@@ -903,6 +903,17 @@ def train_task(
         peft_cfg=peft_cfg,
         strategy_cfg=strategy_cfg,
         task=task,
+        # The subspace strategy derives its bases from gradient statistics
+        # before training, so it needs the task loader, the backbone build
+        # config for its reference loader, and the data settings. Every other
+        # strategy absorbs these in **kwargs.
+        loaders=loaders,
+        build_cfg=build_cfg,
+        batch_size=batch_size,
+        num_workers=num_workers,
+        val_fraction=val_fraction,
+        seed=seed,
+        out_dir=out_dir,
     )
     if len(configured) != 3:
         raise ValueError("Strategy.configure() must return (opt, scheduler, info).")
