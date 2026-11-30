@@ -15,9 +15,41 @@
 # that paper. Re-splitting would make the comparison incomparable, so the
 # released rows are used as-is.
 #
-#   python -m merge_and_rebase.finetune.train_text \
-#     --text-config src/merge_and_rebase/finetune/configs/SUBSPACE/llm-subspace-llama32-1b-trace7.yaml \
-#     --tasks C-STANCE
+# REPRODUCING THE REPORTED NUMBERS
+#
+#   1. one expert per task (seven jobs, each on its own GPU):
+#        python -m merge_and_rebase.finetune.train_text \
+#          --text-config src/merge_and_rebase/finetune/configs/SUBSPACE/llm-subspace-llama32-1b-trace7.yaml \
+#          --tasks <task>
+#      tasks: c-stance fomc meetingbank scienceqa numglue-cm numglue-ds 20minuten
+#
+#   2. the experts, each scored on its own task:
+#        python -m merge_and_rebase.eval.trace_eval \
+#          --experts src/checkpoints/subspace_trace7_llama32_1b/meta-llama__Llama-3.2-1B-Instruct \
+#          --tasks all --split eval --max-length 4096 --batch-size 4
+#
+#   3. the merging coefficient, searched on dev:
+#        ... --split dev --alpha-search 0.1,1.0,0.1
+#
+#   4. Task Arithmetic at the coefficient that search selects (0.4 here):
+#        ... --split eval --alpha 0.4
+#
+#   `--max-length 4096` is not optional. MeetingBank prompts have a median of
+#   1318 tokens and a p90 of 9032; at the training cap of 512 the model
+#   summarises the last fifth of a meeting and ROUGE-L falls by about 17
+#   points. SMAT's harness posts the prompt to its inference server untruncated,
+#   so 512 at evaluation time compares two different measurements.
+#
+#   Results on the seven tasks, Llama-3.2-1B-Instruct, this harness throughout:
+#
+#       method                        expert   TA merged
+#       SMAT (released checkpoints)    54.87       45.92
+#       subspace (this config)         52.40       48.89
+#
+#   SMAT's published figures are 56.61 and 46.11; re-evaluating their released
+#   checkpoints here reproduces the merged number to within 0.2 and the expert
+#   number to within 1.7, which is the offset to keep in mind when reading any
+#   number quoted from their table rather than measured here.
 #
 # TWO THINGS TO KNOW BEFORE LAUNCHING, both consequences of the 8192-wide MLP.
 #
@@ -85,14 +117,15 @@ common:
     epochs: 3
     optimizer:
       name: adamw
-    # SMAT's rate, unmodified. The x10 that was here came from the two-sided
-    # core count -- 64x64 per matrix, 0.46M trainable -- where ||Delta|| ~
-    # lr*sqrt(#parameters) argues for a much larger rate. One-sided trains
-    # m x 64 per matrix, 24.1M parameters, 52x more, and at 2e-4 the training
-    # loss collapsed to 0.02 by the second epoch while held-out likelihood
-    # degraded from the first. The rate is a property of the arm, not of the
-    # method: a two-sided run wants roughly 1e-3 and must not inherit this.
-    lr: 2.0e-5
+    # Not SMAT's 2e-5, and the difference is the parameterisation rather than a
+    # tuning choice. AdamW moves each coordinate by about the learning rate
+    # regardless of gradient scale, so ||Delta|| ~ lr*sqrt(#parameters); the
+    # 112 cores here hold 0.46M trainable values against the backbone's 1.24B,
+    # so matching a full fine-tune's step scale wants 2e-5*sqrt(1.24e9/4.59e5)
+    # ~ 1e-3. A one-sided run trains m x 64 per matrix instead of 64 x 64 --
+    # 24.1M values, 52x more -- and wants ~1.4e-4 by the same rule, so the two
+    # arms must not share this number.
+    lr: 1.0e-3
     # The paper's value, kept so the only difference from the FT control is the
     # hypothesis space.
     weight_decay: 1.0e-3
