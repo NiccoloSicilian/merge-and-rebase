@@ -1,0 +1,237 @@
+# Subspace-constrained fine-tuning on the seven TRACE tasks, Llama-3.2-1B-Instruct.
+#
+# Every eligible matrix is reparameterised as W = W_0 + U C V^T, with U and V
+# frozen bases fixed before training and C the only trainable tensor.
+#
+# Backbone, data, optimiser and epoch counts follow SMAT (Gu et al., 2026,
+# arXiv:2609.33437), which in turn follows MergOPT, so the numbers land beside
+# their Table 1 on Llama-3.2-1B-Instruct:
+#
+#     method   expert   TA merged
+#     FT       54.43    42.64
+#     SMAT     56.61    46.11
+#
+# Data is yanggangu/SMAT-TRACE, the frozen train/dev/eval splits released with
+# that paper. Re-splitting would make the comparison incomparable, so the
+# released rows are used as-is.
+#
+#   python -m merge_and_rebase.finetune.train_text \
+#     --text-config src/merge_and_rebase/finetune/configs/SUBSPACE/llm-subspace-llama32-1b-trace7.yaml \
+#     --tasks C-STANCE
+#
+# TWO THINGS TO KNOW BEFORE LAUNCHING, both consequences of the 8192-wide MLP.
+#
+# Memory. `accumulate_grams` holds one Gram per matrix per side on the GPU for
+# the whole statistics pass. On this backbone (hidden 2048, intermediate 8192,
+# 16 layers) the three 8192x8192 Grams per layer -- gate_proj and up_proj on
+# the output side, down_proj on the input side -- dominate at 268 MB each:
+#
+#     both sides   958 MB/layer x 16 = 15.3 GB, and the task and reference sets
+#                  are both resident while the eigenproblems are solved: ~31 GB
+#     one_sided    369 MB/layer x 16 =  5.9 GB, so ~12 GB
+#
+# The Grams are freed before the parameterisation deep-copies the model, so the
+# two stages do not add. Peak is the statistics stage: ~36 GB both sides with
+# the fp32 model, ~18 GB one-sided. So both sides wants a 48-80 GB card, and
+# `one_sided: true` fits in 24 GB -- but it restricts the delta to C V^T, which
+# is a different arm, not just a cheaper one.
+#
+# Time. `solve_bases` runs eigh in fp64 on CPU. An 8192x8192 eigh is a minute
+# or two, and both sides gives 48 of them per task (3 per layer); one_sided
+# gives 16. Budget roughly an hour per task for the basis stage with both
+# sides, a third of that one-sided. Bases are cached per task and per setting,
+# so a resubmitted run pays it once.
+
+common:
+  seed: 42
+  deterministic: false
+
+  device: cuda
+  # fp32, not bf16. The subspace delta is built in fp32 (U C V^T is a small
+  # correction to a large weight and bf16 would quantise it away), and the
+  # base is cast to the delta's dtype, so a bf16 backbone would leave the
+  # covered matrices fp32 while the embeddings and norms stayed bf16 -- a
+  # mixed-dtype forward. Every other subspace config here is fp32 too.
+  dtype: fp32
+
+  backbone:
+    name: hf_text
+    model_name_or_path: meta-llama/Llama-3.2-1B-Instruct
+    model_arch: auto
+    model_kind: causal_lm
+    trust_remote_code: false
+    use_fast_tokenizer: true
+
+  data:
+    # The paper's effective batch is 8; it is reached as 4 x 2 because the
+    # statistics stage holds a 5.5 GB Gram set beside the model and the
+    # activations of a batch of 8 at 512 tokens in fp32 do not fit next to it.
+    # The optimizer sees the same batch either way, and `gram_batch_size: 128`
+    # still yields 3840 Gram samples -- micro just goes 16 -> 32.
+    batch_size: 4
+    # The cluster allocates 5 CPUs; the collate only pads pre-encoded
+    # rows, so two workers are plenty and the rest stay available to
+    # BLAS, which is what the fp64 eigh stage is bound by.
+    num_workers: 2
+    max_length: 512
+    # TRACE prompts run to 10k characters on MeetingBank. Trimming the prompt
+    # from the left keeps the instruction and the question, which sit at its
+    # end, and guarantees every row still supervises its whole answer. Set to
+    # "right" for the paper's literal reading, which drops rows whose prompt
+    # alone fills the budget.
+    prompt_truncation: left
+
+  train:
+    epochs: 3
+    optimizer:
+      name: adamw
+    # SMAT's rate, unmodified. The x10 that was here came from the two-sided
+    # core count -- 64x64 per matrix, 0.46M trainable -- where ||Delta|| ~
+    # lr*sqrt(#parameters) argues for a much larger rate. One-sided trains
+    # m x 64 per matrix, 24.1M parameters, 52x more, and at 2e-4 the training
+    # loss collapsed to 0.02 by the second epoch while held-out likelihood
+    # degraded from the first. The rate is a property of the arm, not of the
+    # method: a two-sided run wants roughly 1e-3 and must not inherit this.
+    lr: 2.0e-5
+    # The paper's value, kept so the only difference from the FT control is the
+    # hypothesis space.
+    weight_decay: 1.0e-3
+    accumulate_grad_batches: 2
+    lr_scheduler:
+      name: constant
+      warmup_steps: 0
+    grad_clip_norm: 1.0
+    early_stopping: false
+    early_stopping_patience: 5
+
+  strategy:
+    name: subspace
+    params:
+      subspace:
+        k: 64
+        delta: 0.01
+        # 30 Gram terms of 128 samples, accumulated over 128/8 = 16 loader
+        # batches each, so the memory cost is a batch of 8 and the result is
+        # the Gram of a batch of 128.
+        batches: 30
+        gram_batch_size: 128
+        # The reference is the model's own next-token loss on generic text, not
+        # the r^T h(x) probe. The probe exists for vision, whose reference set
+        # has a label space the task head cannot score; a decoder-only LM has a
+        # self-supervised pretraining objective and needs no surrogate.
+        #
+        # It also makes the two sides the same kind of object. A probe gradient
+        # is zero-mean, so A_ref's expectation does not depend on how many
+        # samples are aggregated into a Gram term, while A_task's does -- it is
+        # mu mu^T + Sigma/N. There is then no width at which numerator and
+        # denominator match. With a real loss on both sides both are
+        # mu mu^T + Sigma/N, and the reference inherits the task's width
+        # automatically.
+        reference_objective: lm_loss
+        # 256 x 128 = 32768 samples, which clears the 4 x width threshold for
+        # the 8192-wide down_proj Grams (p/n = 0.25 instead of 2.13). The task
+        # side is stuck at 30 x 128 because a TRACE split is only ~4800 rows,
+        # but the reference is not: Aya has 202k, and this is the side whose
+        # SMALL eigenvalues the criterion reads, so it is where the samples buy
+        # something. Costs ~25 min per task.
+        reference_batches: 256
+        # A generic INSTRUCTION corpus, not a continuation corpus, and not one
+        # of the seven tasks. This is the single most consequential choice in
+        # the block.
+        #
+        # wikitext is what the T5 arm uses, and it is wrong here. The backbone
+        # is instruction-tuned and A_task is the gradient of an
+        # instruction-following loss, while raw continuation never exercises
+        # that mode at all. Everything the seven experts share -- instruction
+        # following, answer formatting, chat structure -- would then be absent
+        # from A_ref, never suppressed, and so selected: every expert would
+        # choose the same subspace, which is exactly the interference this
+        # method exists to avoid.
+        #
+        # Aya is 202k human-written prompt/completion pairs over 65 languages,
+        # Apache-2.0. The multilingual coverage is not incidental: C-STANCE is
+        # Chinese and 20Minuten is German, and an English-only reference would
+        # report their directions as unused and preferentially select into
+        # them -- and into the same ones as each other.
+        reference_dataset: CohereLabs/aya_dataset
+        reference_config: default
+        reference_split: train
+        # Rows are supervised on the response only, through the task's own
+        # encoder, so both Grams see the same supervision placement and the
+        # same truncation rule. 16384 rows covers the 3840 samples without
+        # reuse after empty rows are dropped.
+        reference_size: 65536
+        # Empty = every language Aya has, which is what "generic" means.
+        # Narrowing to [english, chinese, german] is a defensible alternative
+        # but a different reference set, so it has to be asked for.
+        reference_languages: []
+        # Matched to the task's sequence length: dL/dW sums an outer product
+        # per token, so a shorter reference sequence would measure a different
+        # quantity, not a cheaper one.
+        max_length: 512
+        # Set true to fit on 24-40 GB; see the note at the top.
+        one_sided: false
+        no_reference: false
+        # No classification head here: Llama's LM head is pretrained and tied
+        # to the embedding, so A_task is meaningful from the first step. The
+        # warm-up exists only for the randomly initialised T5 head.
+        head_warmup_steps: 0
+
+  output:
+    out_dir: src/checkpoints/subspace_trace7_llama32_1b
+    save_format: full
+    save_last_epoch: true
+    # Generative tasks have no per-task head to keep aside; the LM head is part
+    # of the task vector.
+    extract_heads: false
+
+  logging:
+    use_wandb: false
+    project: null
+    entity: null
+    tags:
+      - subspace
+      - trace7
+      - llama32-1b
+      - lm-loss-reference
+      - aya-reference
+    mode: online
+    local_log_dir: .log
+    log_every_n_steps: 50
+    run_name: null
+
+# SMAT appendix A, following MergOPT. Lower-case on purpose: `--tasks`
+# lower-cases what it is given, while the per-task override lookup is an
+# exact key, so mixed-case keys here would be silently missed and every
+# task would train for the default epoch count.
+datasets_order:
+  - c-stance
+  - fomc
+  - meetingbank
+  - scienceqa
+  - numglue-cm
+  - numglue-ds
+  - 20minuten
+
+datasets:
+  c-stance:
+    train:
+      epochs: 5
+  fomc:
+    train:
+      epochs: 3
+  meetingbank:
+    train:
+      epochs: 7
+  scienceqa:
+    train:
+      epochs: 3
+  numglue-cm:
+    train:
+      epochs: 5
+  numglue-ds:
+    train:
+      epochs: 5
+  20minuten:
+    train:
+      epochs: 7

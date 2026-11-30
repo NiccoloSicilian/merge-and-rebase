@@ -1,5 +1,11 @@
 # merge-and-rebase
 
+> **Fork.** Derived from [apanariello4/merge-and-rebase](https://github.com/apanariello4/merge-and-rebase)
+> (Apache 2.0). Adds `strategy.name = "subspace"`: each eligible matrix is
+> reparameterized as `W = W_0 + U C V^T`, with `U` and `V` frozen bases derived
+> from gradient statistics before training and `C` the only trainable tensor.
+> See [docs/fine-tuning.md](docs/fine-tuning.md) and [NOTICE](NOTICE).
+
 ![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![PyTorch](https://img.shields.io/badge/pytorch-2.1%2B-EE4C2C?logo=pytorch&logoColor=white)
 ![OpenCLIP](https://img.shields.io/badge/backbone-OpenCLIP-1F6FEB)
