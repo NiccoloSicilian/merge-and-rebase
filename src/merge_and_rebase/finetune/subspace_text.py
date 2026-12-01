@@ -113,6 +113,8 @@ ALLOWED: dict[str, Any] = {
     "head_warmup_lr": 1e-3,
     "cache_dir": None,
     "rebuild": False,
+    # See the vision default: diagnostic only, not in the cache key.
+    "save_spectrum": False,
 }
 
 
@@ -152,6 +154,7 @@ def validate(settings: dict[str, Any] | None) -> dict[str, Any]:
     out["one_sided"] = bool(out["one_sided"])
     out["no_reference"] = bool(out["no_reference"])
     out["rebuild"] = bool(out["rebuild"])
+    out["save_spectrum"] = bool(out["save_spectrum"])
     out["reference_objective"] = str(out["reference_objective"]).strip().lower()
     if out["reference_objective"] not in {"probe", "lm_loss"}:
         raise ValueError(
@@ -890,15 +893,16 @@ def prepare(
             torch.cuda.empty_cache()
 
         log("solving the eigenproblems (fp64, on CPU)")
-        bases, report = sb.solve_bases(
+        bases, report, spectra = sb.solve_bases(
             matrices=matrices,
             task_inputs=task_inputs, task_outputs=task_outputs,
             reference_inputs=reference_inputs, reference_outputs=reference_outputs,
             k=values["k"], delta=values["delta"], one_sided=values["one_sided"],
             seed=seed, no_reference=values["no_reference"], log=log,
+            save_spectrum=values["save_spectrum"],
         )
         sb.save_cached(
-            path, bases=bases, report=report,
+            path, bases=bases, report=report, spectra=spectra,
             meta={
                 "task": task, "model": model_tag, "k": values["k"],
                 "delta": values["delta"], "one_sided": values["one_sided"],

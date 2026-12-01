@@ -58,6 +58,12 @@ _DEFAULTS: dict[str, Any] = {
     "include_non_matrices": False,
     "cache_dir": None,
     "rebuild": False,
+    # Store the full eigenvalue spectrum per matrix in the basis file, so k can
+    # be questioned afterwards instead of only assumed. Off by default: it is a
+    # diagnostic, and it is not part of the cache key, so turning it on does
+    # not invalidate a cached basis -- which also means a cached file written
+    # without it will not gain one until `rebuild` is set.
+    "save_spectrum": False,
 }
 
 
@@ -240,6 +246,7 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
     settings["no_reference"] = bool(settings["no_reference"])
     settings["include_non_matrices"] = bool(settings["include_non_matrices"])
     settings["rebuild"] = bool(settings["rebuild"])
+    settings["save_spectrum"] = bool(settings["save_spectrum"])
     if not settings["no_reference"] and not settings["reference_datasets"]:
         raise ValueError(
             "strategy.params.subspace needs reference_datasets (a task NOT being "
@@ -489,7 +496,7 @@ def _bases(
             reference_outputs[name] /= count
 
     log("solving the eigenproblems (fp64, on CPU)")
-    bases, report = sb.solve_bases(
+    bases, report, spectra = sb.solve_bases(
         matrices=matrices,
         task_inputs=task_inputs,
         task_outputs=task_outputs,
@@ -501,11 +508,13 @@ def _bases(
         seed=seed,
         no_reference=settings["no_reference"],
         log=log,
+        save_spectrum=settings["save_spectrum"],
     )
     sb.save_cached(
         path,
         bases=bases,
         report=report,
+        spectra=spectra,
         meta={
             "task": task,
             "model_name": str(model_name),

@@ -129,8 +129,11 @@ def top_directions(
     reduced = inverse @ P @ inverse.T
     reduced = 0.5 * (reduced + reduced.T)
     values, vectors = torch.linalg.eigh(reduced)
-    order = torch.argsort(values, descending=True)[:k]
-    basis = torch.linalg.qr(inverse.T @ vectors[:, order])[0]
+    order = torch.argsort(values, descending=True)
+    basis = torch.linalg.qr(inverse.T @ vectors[:, order[:k]])[0]
+    # The whole spectrum, descending -- not just the k kept. Choosing k from
+    # the data means asking where the eigenvalues stop being worth keeping, and
+    # that question cannot be answered from the k you already decided on.
     return basis.float(), values[order].float()
 
 
@@ -317,18 +320,38 @@ def solve_bases(
     seed: int,
     no_reference: bool,
     log: Callable[[str], None] | None = None,
-) -> tuple[dict[str, dict[str, torch.Tensor | None]], dict[str, dict[str, float]]]:
+    save_spectrum: bool = False,
+) -> tuple[
+    dict[str, dict[str, torch.Tensor | None]],
+    dict[str, dict[str, float]],
+    dict[str, dict[str, torch.Tensor]],
+]:
     """One eigenproblem per matrix per side, plus the diagnostics that say
     whether the result is selective at all."""
 
     bases: dict[str, dict[str, torch.Tensor | None]] = {}
     report: dict[str, dict[str, float]] = {}
+    spectra: dict[str, dict[str, torch.Tensor]] = {}
     random = torch.Generator().manual_seed(seed + 2)
     for index, (name, param) in enumerate(matrices, 1):
         rows, columns = int(param.shape[0]), int(param.shape[1])
         rank = rank_for((rows, columns), k, one_sided)
-        basis, _ = top_directions(task_inputs[name], reference_inputs[name], rank, delta)
+        basis, values_in = top_directions(
+            task_inputs[name], reference_inputs[name], rank, delta
+        )
+        # lambda normalised by the level a random direction reaches, so 1.0
+        # means "no better than chance" on every matrix regardless of scale --
+        # the same convention `sel` already uses, but per direction.
+        scale_in = float(
+            torch.diagonal(task_inputs[name]).sum()
+            / max(float(torch.diagonal(reference_inputs[name]).sum()), 1e-30)
+        )
+        normalised_in = values_in / max(scale_in, 1e-30)
         row: dict[str, float] = {"rank": float(rank)}
+        row["lam_cut_in"] = float(normalised_in[rank - 1])
+        row["lam_top_in"] = float(normalised_in[0])
+        if save_spectrum:
+            spectra.setdefault(name, {})["input"] = normalised_in.cpu()
         row["own_in"], row["generic_in"], row["sel_in"] = energy_ratio(
             basis, task_inputs[name], reference_inputs[name]
         )
@@ -338,9 +361,18 @@ def solve_bases(
         )
         output_basis = None
         if not one_sided:
-            output_basis, _ = top_directions(
+            output_basis, values_out = top_directions(
                 task_outputs[name], reference_outputs[name], rank, delta
             )
+            scale_out = float(
+                torch.diagonal(task_outputs[name]).sum()
+                / max(float(torch.diagonal(reference_outputs[name]).sum()), 1e-30)
+            )
+            normalised_out = values_out / max(scale_out, 1e-30)
+            row["lam_cut_out"] = float(normalised_out[rank - 1])
+            row["lam_top_out"] = float(normalised_out[0])
+            if save_spectrum:
+                spectra.setdefault(name, {})["output"] = normalised_out.cpu()
             row["own_out"], row["generic_out"], row["sel_out"] = energy_ratio(
                 output_basis, task_outputs[name], reference_outputs[name]
             )
@@ -384,7 +416,13 @@ def solve_bases(
             )
         else:
             log(f"  selective: median sel={selectivity:.2f} against about 1.0 for random")
-    return bases, report
+        log(
+            f"  lambda normalised: top={median('lam_top_in'):.1f} "
+            f"at the cut (k={k})={median('lam_cut_in'):.2f}  [1.0 = random]"
+        )
+        if save_spectrum:
+            log(f"  full spectra saved for {len(spectra)} matrices")
+    return bases, report, spectra
 
 
 def cache_key(
@@ -469,10 +507,23 @@ def save_cached(
     bases: Mapping[str, dict[str, torch.Tensor | None]],
     report: Mapping[str, dict[str, float]],
     meta: Mapping[str, Any],
+    spectra: Mapping[str, dict[str, torch.Tensor]] | None = None,
 ) -> None:
+    """Write the bases, plus the diagnostics beside them.
+
+    The spectra go only into the ``.pt``: a full eigenvalue list per matrix per
+    side is of order a million numbers, which belongs in a tensor file and not
+    in the JSON sidecar meant to be read.
+    """
+
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".partial")
-    torch.save({"bases": dict(bases), "report": dict(report), "meta": dict(meta)}, temporary)
+    payload: dict[str, Any] = {
+        "bases": dict(bases), "report": dict(report), "meta": dict(meta),
+    }
+    if spectra:
+        payload["spectra"] = {k: dict(v) for k, v in spectra.items()}
+    torch.save(payload, temporary)
     temporary.replace(path)
     with path.with_suffix(".json").open("w") as handle:
         json.dump({"meta": dict(meta), "report": dict(report)}, handle, indent=2)
