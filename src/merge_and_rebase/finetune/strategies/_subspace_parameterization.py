@@ -62,9 +62,11 @@ class _SubspaceModule(nn.Module):
         cores: list[nn.Parameter],
         bases: list[torch.Tensor],
         output_bases: list[torch.Tensor | None],
+        diagonal: bool = False,
     ) -> None:
         super().__init__()
         self.names = tuple(names)
+        self._diagonal = bool(diagonal)
         self.params = nn.ParameterList(cores)
         # Buffers, not parameters: they must move with the module and be saved
         # nowhere, since the checkpoint is the materialised weight.
@@ -81,6 +83,11 @@ class _SubspaceModule(nn.Module):
         # fp32 regardless of any surrounding autocast: the delta is a small
         # correction to a large weight and bf16 would quantise it away.
         with torch.autocast(device_type=core.device.type, enabled=False):
+            if self._diagonal:
+                # sum_i c_i u_i v_i^T: each core entry scales one paired
+                # direction instead of mixing every (i, j) pair.
+                output_basis = getattr(self, f"output_basis_{index}")
+                return (output_basis.float() * core.float()) @ basis.float().T
             value = core.float() @ basis.float().T
             if self._two_sided[index]:
                 output_basis = getattr(self, f"output_basis_{index}")
@@ -149,6 +156,7 @@ def bind_subspace_parameterization(
     named_params: list[tuple[str, nn.Parameter]],
     bases: Mapping[str, Mapping[str, torch.Tensor | None]],
     device: torch.device,
+    diagonal: bool = False,
 ) -> list[nn.Parameter]:
     """Install the cores and route the forward through the materialised weights.
 
@@ -198,9 +206,15 @@ def bind_subspace_parameterization(
                 f"weight has {param.shape[0]}"
             )
         rows = param.shape[0] if output_basis is None else output_basis.shape[1]
+        if diagonal and output_basis is None:
+            raise RuntimeError(
+                f"{name}: a diagonal core pairs u_i with v_i, and one_sided has "
+                "no second basis to pair against"
+            )
         param.requires_grad_(False)
         names.append(name)
-        cores.append(nn.Parameter(torch.zeros(rows, basis.shape[1], dtype=torch.float32, device=device)))
+        shape = (basis.shape[1],) if diagonal else (rows, basis.shape[1])
+        cores.append(nn.Parameter(torch.zeros(*shape, dtype=torch.float32, device=device)))
         input_bases.append(basis)
         output_bases.append(output_basis)
 
@@ -211,7 +225,7 @@ def bind_subspace_parameterization(
     # so on a model that ties its output head to its embedding (Llama-3.2 does)
     # the head is absent from the map and would be left pointing at an emptied
     # tensor. The copy is a full model's worth of memory and it stays.
-    subspace_module = _SubspaceModule(names, cores, input_bases, output_bases).to(device)
+    subspace_module = _SubspaceModule(names, cores, input_bases, output_bases, diagonal).to(device)
 
     def _current_param_map() -> dict[str, torch.Tensor]:
         return _materialized_param_map(

@@ -20,6 +20,7 @@ Configuration, under ``strategy.params.subspace``:
     one_sided           restrict only the input side, delta = C V^T
     no_reference        ablation: use the identity instead of the reference Grams
     include_non_matrices  also train the non-2-D tensors in the trainable set
+    diagonal_core       C = diag(c): k parameters per matrix instead of k^2
     cache_dir           where bases are cached (default: <out_dir>/subspace_bases)
     rebuild             recompute even when a cached file exists
 """
@@ -56,6 +57,11 @@ _DEFAULTS: dict[str, Any] = {
     "one_sided": False,
     "no_reference": False,
     "include_non_matrices": False,
+    # C = diag(c) instead of a free k x k core: the delta becomes
+    # sum_i c_i u_i v_i^T, k parameters per matrix instead of k^2. Only
+    # meaningful two-sided, since it pairs the i-th output direction with the
+    # i-th input one. The bases are unchanged, so a cached basis still applies.
+    "diagonal_core": False,
     "cache_dir": None,
     "rebuild": False,
     # Store the full eigenvalue spectrum per matrix in the basis file, so k can
@@ -177,6 +183,7 @@ class SubspaceFinetune:
             named_params=named_params,
             bases={name: bases[name] for name, _ in matrices},
             device=device,
+            diagonal=settings["diagonal_core"],
         )
         drift = _drift(model, before)
         log(
@@ -245,6 +252,7 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
     settings["one_sided"] = bool(settings["one_sided"])
     settings["no_reference"] = bool(settings["no_reference"])
     settings["include_non_matrices"] = bool(settings["include_non_matrices"])
+    settings["diagonal_core"] = bool(settings["diagonal_core"])
     settings["rebuild"] = bool(settings["rebuild"])
     settings["save_spectrum"] = bool(settings["save_spectrum"])
     if not settings["no_reference"] and not settings["reference_datasets"]:
