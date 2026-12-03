@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -145,6 +146,41 @@ def _write_cached_top1(
     print(f"{task}: [computed] {label}: {top1:.6f} (saved to {cache_path})")
 
 
+def _reroot_tuned_ckpts(
+    tuned_by_task: dict[str, Any], ckpt_root: str | None
+) -> dict[str, str]:
+    """Move every checkpoint path to a different training ``out_dir``.
+
+    A rank sweep differs from the tracked config only in where the experts
+    live, so re-rooting lets one config serve every arm instead of a
+    near-duplicate file per arm.
+
+    What is replaced is exactly the ``out_dir`` a training run was given:
+    train_vision writes to ``<out_dir>/<clip_model>/<pretrained>/<task>/<file>``,
+    so the four trailing components are the layout and everything above them
+    is the root. Taking the common prefix instead would swallow the model and
+    pretrain directories, since every task shares them.
+    """
+
+    paths = {str(task): str(path) for task, path in tuned_by_task.items()}
+    if not ckpt_root or not paths:
+        return paths
+
+    rerooted: dict[str, str] = {}
+    old_roots: set[str] = set()
+    for task, path in paths.items():
+        parts = os.path.normpath(path).split(os.sep)
+        if len(parts) < 5:
+            raise ValueError(
+                f"--ckpt-root needs <out_dir>/<model>/<pretrained>/<task>/<file> "
+                f"paths to re-root; '{path}' for task '{task}' is too short"
+            )
+        old_roots.add(os.sep.join(parts[:-4]))
+        rerooted[task] = os.path.join(ckpt_root, *parts[-4:])
+    print(f"--ckpt-root: {', '.join(sorted(old_roots))} -> {ckpt_root}")
+    return rerooted
+
+
 def _save_merged_state_dict_if_requested(
     merged_sd: dict[str, torch.Tensor],
     save_merged: Any,
@@ -201,6 +237,14 @@ def main() -> None:
     )
     # Method knobs
     p.add_argument("--keep-ratio", type=float, default=None, help="Keep top |Δ| ratio (task arithmetic)")
+    p.add_argument(
+        "--ckpt-root",
+        type=str,
+        default=None,
+        help="Re-root every config 'tuned_ckpts' path at this directory, so one "
+             "merge config serves every arm of a sweep. The replaced part is the "
+             "common prefix of the configured paths.",
+    )
 
     # Single-task accuracy cache (baseline for normalization)
     p.add_argument(
@@ -359,6 +403,7 @@ def main() -> None:
 
     tuned_by_task = cfg.get("tuned_ckpts", None)
     if tuned_by_task is not None:
+        tuned_by_task = _reroot_tuned_ckpts(tuned_by_task, getattr(args, "ckpt_root", None))
         tuned_by_task = {t: resolve_ckpt_path(str(p)) for t, p in tuned_by_task.items()}
     zero_shot_only = _resolve_zero_shot_only(cfg)
     if zero_shot_only:
