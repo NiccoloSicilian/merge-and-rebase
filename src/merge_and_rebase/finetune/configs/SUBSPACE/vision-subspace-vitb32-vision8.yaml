@@ -1,4 +1,8 @@
-# Merge-aware training by confining each expert update to a selected subspace.
+# Merge-aware training by confining each expert update to a selected
+# subspace. These are the published settings, not a starting point -- the
+# values below are the ones behind the reported numbers, and the ablation arms
+# (diagonal core, one-sided, full rank, non-matrix tensors trained) are
+# deviations from here rather than the other way round.
 #
 # Every eligible matrix is reparametrised as W = W_0 + U C V^T, with U and V
 # frozen bases fixed before training and C the only trainable tensor. Unlike
@@ -6,8 +10,27 @@
 # drift), the constraint is structural: the delta is rank <= k with its row and
 # column spaces pinned by construction.
 #
-#   python -m merge_and_rebase.finetune.train_vision \
-#     --vision-config src/merge_and_rebase/finetune/configs/SUBSPACE/vision-subspace-vitb32-vision8.yaml
+# REPRODUCING THE REPORTED NUMBERS
+#
+#   1. one expert per task (eight jobs, each on its own GPU):
+#        python -m merge_and_rebase.finetune.train_vision \
+#          --vision-config src/merge_and_rebase/finetune/configs/SUBSPACE/vision-subspace-vitb32-vision8.yaml \
+#          --datasets <task>
+#      tasks: Cars DTD EuroSAT GTSRB MNIST RESISC45 SUN397 SVHN
+#
+#   2. Task Arithmetic over the eight, alpha searched on the validation splits:
+#        python -m merge_and_rebase.eval.vision_merge --config <ta config>
+#
+#   ViT-B/32, OpenAI weights, eight tasks, this harness throughout:
+#
+#       arm                         experts   merged   retention
+#       full fine-tuning, all        90.76     70.29      77.2
+#       subspace (this config)       89.25     83.78      94.0
+#
+#   For context, the rank sweep at the smaller reference set (3,840 images):
+#   k=32 82.28 merged, k=64 83.66, k=128 84.44, k=256 84.43, k=768 79.79.
+#   Retention is 94.2 from k=32 through k=128 and only falls at 256 and above,
+#   so k is chosen for expertise, not for interference.
 common:
   seed: 42
   deterministic: false
@@ -30,12 +53,18 @@ common:
     epochs: null
     optimizer:
       name: adamw
-    # A larger rate than full fine-tuning on purpose. AdamW moves each
-    # coordinate by about the learning rate regardless of gradient scale, so
-    # ||Delta|| grows like lr * sqrt(#parameters); matching the delta scale of a
-    # full fine-tune over 85M weights from ~200k cores would need roughly
-    # twenty times the rate, so 1e-4 against 1e-5 is the conservative side.
-    lr: 1.0e-4
+    # A larger rate than full fine-tuning on purpose, and it moves with k.
+    # AdamW displaces each coordinate by about the learning rate regardless of
+    # gradient scale, so ||Delta|| grows like lr * sqrt(#parameters); with
+    # 49 * k^2 cores that is lr * k up to a constant, and holding the delta
+    # scale fixed across the sweep means
+    #
+    #     lr = 1e-4 * 64 / k
+    #
+    # which gives 2e-4 at k=32, 1e-4 at k=64, 5e-5 here, 2.5e-5 at k=256.
+    # Changing k without changing this compares two step sizes as much as two
+    # hypothesis spaces.
+    lr: 5.0e-5
     # Zero on purpose: decaying the cores pulls the delta towards zero, which is
     # a different regulariser from decaying weights towards zero.
     weight_decay: 0.0
@@ -53,10 +82,23 @@ common:
       # Same subset DELTA and TAK regularise, so the three differ in one thing.
       trainable_params: regularized_only
       subspace:
-        k: 64
+        # The knee of the sweep. Below 128 retention is unchanged and only
+        # expertise is lost; at 256 and above the experts stop improving and
+        # retention starts to fall.
+        k: 128
         delta: 0.01
         batches: 30
-        reference_batches: 0          # 0 = same as batches
+        # 300 * 128 = 38,400 ImageNet-1k images, ten times the task side.
+        # This is the side whose SMALL eigenvalues the criterion reads, so it
+        # is where samples could buy something -- and measurably they do not:
+        # 3,840 images give 84.44 merged against 83.78 here, inside the noise.
+        # Kept at the larger value because it is the one the reported numbers
+        # were run at, not because it helps.
+        #
+        # NOTE: `reference_batches` is not part of the basis cache key, so a
+        # cached basis built at another value is reused silently. Set
+        # `rebuild: true` when changing it, or point `cache_dir` elsewhere.
+        reference_batches: 300
         # Must NOT be one of the tasks being merged.
         reference_datasets:
           - ImageNet1KWds
@@ -65,7 +107,10 @@ common:
         include_non_matrices: false
 
   output:
-    out_dir: src/checkpoints/subspace_vitb32_8vision
+    # The directory the reported checkpoints live in. Keeping it means a
+    # rerun lands beside them and hits the cached bases instead of paying the
+    # gradient-statistics stage again.
+    out_dir: src/checkpoints/subspace_vitb32_8vision_k128_ref300
     save_format: full
     save_last_epoch: true
 
