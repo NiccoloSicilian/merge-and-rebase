@@ -1737,11 +1737,15 @@ def _apply_sweep_overrides(global_cfg: dict[str, Any], args: Any) -> None:
     not this function's, so it is passed rather than derived.
     """
 
+    applied: list[str] = []
+
     if getattr(args, "out_dir", None) is not None:
         global_cfg.setdefault("output", {})["out_dir"] = str(args.out_dir)
+        applied.append(f"out_dir={args.out_dir}")
 
     if getattr(args, "lr", None) is not None:
         global_cfg.setdefault("train", {})["lr"] = float(args.lr)
+        applied.append(f"lr={float(args.lr):g}")
 
     if getattr(args, "k", None) is not None:
         subspace = (
@@ -1754,6 +1758,7 @@ def _apply_sweep_overrides(global_cfg: dict[str, Any], args: Any) -> None:
         if k_new < 1:
             raise ValueError("--k must be positive")
         subspace["k"] = k_new
+        applied.append(f"k={k_new}")
         if k_new != k_cfg and getattr(args, "out_dir", None) is None:
             # The basis cache keys on k, so bases never collide; checkpoints
             # key on nothing but the task, so they do. A sweep arm run without
@@ -1764,6 +1769,12 @@ def _apply_sweep_overrides(global_cfg: dict[str, Any], args: Any) -> None:
                 f"{global_cfg.get('output', {}).get('out_dir', '?')}"
             )
 
+    # Printed because a silently dropped override is the failure mode here:
+    # the run completes, writes to the config's directory at the config's
+    # settings, and reads as a successful experiment of the wrong thing.
+    if applied:
+        print("CLI overrides applied: " + ", ".join(applied))
+
 
 def main() -> None:
     run_logger = None
@@ -1773,6 +1784,11 @@ def main() -> None:
 
         cfg_file = _load_config(args.vision_config)
         common = _get_common_cfg(cfg_file)
+        # Before anything copies it. Both `global_cfg` and the per-task
+        # `task_cfg` are deep copies of `common`, so overriding the copy would
+        # leave every per-task value -- rank, learning rate, out_dir -- reading
+        # the file and silently discarding the flags.
+        _apply_sweep_overrides(common, args)
         if str(_get(common, "backbone.name", "openclip")).lower() == "dinov2":
             from ._dinov2 import run_training
 
@@ -1784,7 +1800,6 @@ def main() -> None:
 
         # Global cfg is common with selected CLI overrides.
         global_cfg = deepcopy(common)
-        _apply_sweep_overrides(global_cfg, args)
         reference_resolution_context = _build_reference_task_resolution_context(
             training_tasks=list(training_tasks),
             suite=getattr(args, "suite", None),
