@@ -6,6 +6,7 @@ from . import (  # noqa: F401
     actmerge,
     cart,
     dare,
+    della,
     dc_merge,
     functional,
     isoc_merge,
