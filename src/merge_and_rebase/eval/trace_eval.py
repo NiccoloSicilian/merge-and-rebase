@@ -135,6 +135,8 @@ def build_model(
     device: torch.device,
     dtype: torch.dtype,
     expert_template: str | None = None,
+    method: str = "task_arithmetic",
+    method_params: dict | None = None,
     log=print,
 ):
     """The base model, one expert, or the Task Arithmetic merge of all experts.
@@ -186,14 +188,43 @@ def build_model(
         return model.to(device).eval(), tokenizer, {t: loader(t) for t in found}
 
     base_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-    merged = {key: value.float().clone() for key, value in base_state.items()}
-    for task in sorted(found):
-        vector = _task_vector(base_state, loader(task))
-        for key, delta in vector.items():
-            merged[key] += alpha * delta
-        log(f"  + {task}: {len(vector)} tensors")
-    log(f"task arithmetic over {len(found)} experts at alpha={alpha}")
-    model.load_state_dict({k: v.to(base_state[k].dtype) for k, v in merged.items()})
+
+    if method == "task_arithmetic":
+        # Kept as its own path rather than routed through the registry: the
+        # reported TRACE numbers came from these lines, and the registry's
+        # key filter covers a slightly different set, so sharing the code
+        # would move a published result for no gain.
+        merged = {key: value.float().clone() for key, value in base_state.items()}
+        for task in sorted(found):
+            vector = _task_vector(base_state, loader(task))
+            for key, delta in vector.items():
+                merged[key] += alpha * delta
+            log(f"  + {task}: {len(vector)} tensors")
+        log(f"task arithmetic over {len(found)} experts at alpha={alpha}")
+    else:
+        from ..merge.registry import get_method, list_methods
+
+        try:
+            impl = get_method(method)
+        except Exception as exc:  # unknown name: say which ones exist
+            raise ValueError(
+                f"unknown merge method {method!r}; available: {sorted(list_methods())}"
+            ) from exc
+        tuned_states = [loader(task) for task in sorted(found)]
+        log(f"{method} over {len(tuned_states)} experts at alpha={alpha}, "
+            f"params={method_params or {}}")
+        merged = impl.merge(
+            base=base_state,
+            tuned=tuned_states,
+            alpha=float(alpha),
+            strict=False,
+            method_params=dict(method_params or {}),
+        )
+        del tuned_states
+
+    model.load_state_dict(
+        {k: (merged[k] if k in merged else v).to(v.dtype) for k, v in base_state.items()}
+    )
     return model.to(device).eval(), tokenizer, {}
 
 
@@ -262,6 +293,12 @@ def main() -> None:
                              "Overrides --experts.")
     parser.add_argument("--tasks", default="all", help="comma-separated, or 'all'")
     parser.add_argument("--split", default="eval", choices=("eval", "dev", "train"))
+    parser.add_argument("--method", default="task_arithmetic",
+                        help="merge method: task_arithmetic (default), weighted_average, "
+                             "ties_merge, dare_merge, isoc_merge, tsv_merge, ...")
+    parser.add_argument("--method-params", default=None, metavar="JSON",
+                        help='method parameters, e.g. \'{"topk": 0.5}\' for TIES '
+                             'or \'{"drop_rate": 0.3}\' for DARE')
     parser.add_argument("--alpha", type=float, default=None,
                         help="Task Arithmetic coefficient; omit to score each expert alone")
     parser.add_argument("--alpha-search", default=None,
@@ -335,6 +372,8 @@ def main() -> None:
             checkpoint_name=args.checkpoint_name, tasks=tasks, alpha=alpha,
             device=device, dtype=dtype,
             expert_template=None if label == "base" else args.expert_template,
+            method=args.method,
+            method_params=json.loads(args.method_params) if args.method_params else None,
         )
         scores: dict[str, float] = {}
         for task in tasks:
