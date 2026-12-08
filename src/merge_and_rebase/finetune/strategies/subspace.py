@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -431,9 +432,15 @@ def _bases(
         # Before the cache: these bases are free to make, and keying them off
         # the same file as the solved ones would be one rename away from
         # silently reading the wrong arm.
-        generator = torch.Generator().manual_seed(seed + 977)
-        log(f"random_bases ablation: Haar-random orthonormal bases, k={settings['k']}, "
-            f"no gradient statistics computed")
+        # Per task, not one draw shared by every expert. The solved bases are
+        # per task, so sharing would change the structure as well as the
+        # criterion: all experts would sit in one subspace, overlap 1.0, and
+        # the arm would answer whether a single common subspace suffices
+        # rather than whether the criterion earns its cost.
+        offset = zlib.crc32(str(task).encode()) % 1_000_003
+        generator = torch.Generator().manual_seed(seed + 977 + offset)
+        log(f"random_bases ablation: Haar-random orthonormal bases per task, "
+            f"k={settings['k']}, seed offset {offset}, no gradient statistics computed")
         bases: dict[str, dict[str, torch.Tensor | None]] = {}
         for name, param in matrices:
             rows, columns = int(param.shape[0]), int(param.shape[1])
