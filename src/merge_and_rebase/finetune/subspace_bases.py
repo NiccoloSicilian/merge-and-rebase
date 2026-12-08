@@ -93,6 +93,48 @@ def rank_for(shape: tuple[int, int], k: int, one_sided: bool) -> int:
 # ── the eigenproblem ───────────────────────────────────────────────────────
 
 
+def reference_whitener(denominator: torch.Tensor, delta: float) -> torch.Tensor:
+    """``R^-1`` for the ridged reference Gram ``C = Q + ridge = R R^T``.
+
+    Shared by the two things that need the reference's metric: the whitening
+    that reduces the generalised eigenproblem to a symmetric one, and the
+    reference-only ablation, which draws its directions as ``R^-T g`` so the
+    sample is isotropic in that metric -- amplifying exactly the directions
+    where the generic model has little energy.
+    """
+
+    size = denominator.shape[0]
+    Q = denominator.double().cpu()
+    C = Q + delta * (torch.diagonal(Q).sum() / size) * torch.eye(size, dtype=torch.float64)
+    C = 0.5 * (C + C.T)
+    try:
+        R = torch.linalg.cholesky(C)
+    except Exception:
+        # Not positive definite at this ridge: floor the eigenvalues instead,
+        # which regularises where it is needed rather than uniformly.
+        values, vectors = torch.linalg.eigh(C)
+        floor = max(float(values.max()) * 1e-10, 1e-30)
+        C = vectors @ torch.diag(values.clamp_min(floor)) @ vectors.T
+        R = torch.linalg.cholesky(0.5 * (C + C.T))
+    return torch.linalg.solve_triangular(R, torch.eye(size, dtype=torch.float64), upper=False)
+
+
+def random_in_reference_metric(
+    denominator: torch.Tensor, k: int, delta: float, generator: torch.Generator
+) -> torch.Tensor:
+    """``k`` random orthonormal directions, drawn in the reference's metric.
+
+    ``R^-T g`` has covariance ``C^-1``, so a direction the generic model
+    barely uses is sampled with a weight inversely proportional to its generic
+    energy. The span is random -- different per task, overlapping at chance --
+    but tilted away from the generic subspace. No task statistic is read.
+    """
+
+    inverse = reference_whitener(denominator, delta)
+    draw = torch.randn(inverse.shape[0], k, generator=generator, dtype=torch.float64)
+    return torch.linalg.qr(inverse.T @ draw)[0].float()
+
+
 def top_directions(
     numerator: torch.Tensor,
     denominator: torch.Tensor,
@@ -110,22 +152,10 @@ def top_directions(
 
     size = numerator.shape[0]
     P = numerator.double().cpu()
-    Q = denominator.double().cpu()
-    C = Q + delta * (torch.diagonal(Q).sum() / size) * torch.eye(size, dtype=torch.float64)
     # Grams are symmetric in exact arithmetic, but accumulation leaves them
-    # asymmetric at roundoff level and both factorisations assume otherwise.
-    C = 0.5 * (C + C.T)
+    # asymmetric at roundoff level and the factorisation assumes otherwise.
     P = 0.5 * (P + P.T)
-    try:
-        R = torch.linalg.cholesky(C)
-    except Exception:
-        # Not positive definite at this ridge: floor the eigenvalues instead,
-        # which regularises where it is needed rather than uniformly.
-        values, vectors = torch.linalg.eigh(C)
-        floor = max(float(values.max()) * 1e-10, 1e-30)
-        C = vectors @ torch.diag(values.clamp_min(floor)) @ vectors.T
-        R = torch.linalg.cholesky(0.5 * (C + C.T))
-    inverse = torch.linalg.solve_triangular(R, torch.eye(size, dtype=torch.float64), upper=False)
+    inverse = reference_whitener(denominator, delta)
     reduced = inverse @ P @ inverse.T
     reduced = 0.5 * (reduced + reduced.T)
     values, vectors = torch.linalg.eigh(reduced)

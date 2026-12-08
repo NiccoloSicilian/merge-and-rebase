@@ -65,6 +65,12 @@ _DEFAULTS: dict[str, Any] = {
     # helps". Skips the gradient statistics entirely, since nothing reads
     # them.
     "random_bases": False,
+    # Ablation: keep the reference, drop the task. The basis is drawn at
+    # random in the reference's metric, so it avoids the generic subspace
+    # without ever reading where the task wants to go. Together with
+    # `no_reference`, which keeps the task and drops the reference, it splits
+    # the criterion into its numerator and its denominator.
+    "reference_only": False,
     # C = diag(c) instead of a free k x k core: the delta becomes
     # sum_i c_i u_i v_i^T, k parameters per matrix instead of k^2. Only
     # meaningful two-sided, since it pairs the i-th output direction with the
@@ -261,9 +267,17 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
     settings["no_reference"] = bool(settings["no_reference"])
     settings["include_non_matrices"] = bool(settings["include_non_matrices"])
     settings["random_bases"] = bool(settings["random_bases"])
+    settings["reference_only"] = bool(settings["reference_only"])
     settings["diagonal_core"] = bool(settings["diagonal_core"])
     settings["rebuild"] = bool(settings["rebuild"])
     settings["save_spectrum"] = bool(settings["save_spectrum"])
+    if settings["reference_only"] and (settings["random_bases"] or settings["no_reference"]):
+        raise ValueError(
+            "reference_only is already an ablation of the criterion: it keeps "
+            "the reference and drops the task. Combining it with random_bases "
+            "(which drops both) or no_reference (which drops the reference) "
+            "would name one arm and run another"
+        )
     if settings["random_bases"] and settings["no_reference"]:
         raise ValueError(
             "random_bases and no_reference are two different ablations; "
@@ -478,17 +492,24 @@ def _bases(
     for _, param in matrices:
         param.requires_grad_(True)
 
-    log(f"task gradients: {settings['batches']} batches")
-    task_inputs, task_outputs, seen = sb.accumulate_grams(
-        model=model,
-        matrices=matrices,
-        loader=loaders.train,
-        batches=settings["batches"],
-        kind="task",
-        device=device,
-        log=log,
-    )
-    dead = [name for name, _ in matrices if float(torch.diagonal(task_inputs[name]).sum()) <= 0]
+    task_inputs: dict[str, torch.Tensor] = {}
+    task_outputs: dict[str, torch.Tensor] = {}
+    if settings["reference_only"]:
+        log("reference_only: the task statistics are not collected")
+    else:
+        log(f"task gradients: {settings['batches']} batches")
+        task_inputs, task_outputs, seen = sb.accumulate_grams(
+            model=model,
+            matrices=matrices,
+            loader=loaders.train,
+            batches=settings["batches"],
+            kind="task",
+            device=device,
+            log=log,
+        )
+    dead = [] if settings["reference_only"] else [
+        name for name, _ in matrices if float(torch.diagonal(task_inputs[name]).sum()) <= 0
+    ]
     if dead:
         # The eigenvectors of a zero matrix are arbitrary, so the basis would be
         # meaningless and training would silently run in a random subspace.
@@ -553,6 +574,30 @@ def _bases(
         for name, _ in matrices:
             reference_inputs[name] /= count
             reference_outputs[name] /= count
+
+    if settings["reference_only"]:
+        offset = zlib.crc32(str(task).encode()) % 1_000_003
+        generator = torch.Generator().manual_seed(seed + 613 + offset)
+        log(f"reference_only: drawing {settings['k']} directions per side in the "
+            f"reference metric, seed offset {offset}")
+        bases = {}
+        for name, param in matrices:
+            rank = sb.rank_for((int(param.shape[0]), int(param.shape[1])),
+                               settings["k"], settings["one_sided"])
+            entry: dict[str, torch.Tensor | None] = {
+                "basis": sb.random_in_reference_metric(
+                    reference_inputs[name], rank, settings["delta"], generator
+                ).to(device=device)
+            }
+            entry["output_basis"] = (
+                None
+                if settings["one_sided"]
+                else sb.random_in_reference_metric(
+                    reference_outputs[name], rank, settings["delta"], generator
+                ).to(device=device)
+            )
+            bases[name] = entry
+        return bases
 
     log("solving the eigenproblems (fp64, on CPU)")
     bases, report, spectra = sb.solve_bases(
