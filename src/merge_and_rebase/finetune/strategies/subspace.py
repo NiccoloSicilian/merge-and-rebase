@@ -57,6 +57,13 @@ _DEFAULTS: dict[str, Any] = {
     "one_sided": False,
     "no_reference": False,
     "include_non_matrices": False,
+    # Ablation: Haar-random orthonormal bases instead of solved ones, same
+    # shapes and the same rank budget. `no_reference` still selects from the
+    # task's own statistics; this selects nothing at all, so it is what
+    # separates "the rank constraint helps merging" from "our criterion
+    # helps". Skips the gradient statistics entirely, since nothing reads
+    # them.
+    "random_bases": False,
     # C = diag(c) instead of a free k x k core: the delta becomes
     # sum_i c_i u_i v_i^T, k parameters per matrix instead of k^2. Only
     # meaningful two-sided, since it pairs the i-th output direction with the
@@ -252,9 +259,20 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
     settings["one_sided"] = bool(settings["one_sided"])
     settings["no_reference"] = bool(settings["no_reference"])
     settings["include_non_matrices"] = bool(settings["include_non_matrices"])
+    settings["random_bases"] = bool(settings["random_bases"])
     settings["diagonal_core"] = bool(settings["diagonal_core"])
     settings["rebuild"] = bool(settings["rebuild"])
     settings["save_spectrum"] = bool(settings["save_spectrum"])
+    if settings["random_bases"] and settings["no_reference"]:
+        raise ValueError(
+            "random_bases and no_reference are two different ablations; "
+            "random_bases already ignores every statistic, so combining them "
+            "would only hide which one was meant"
+        )
+    if settings["random_bases"]:
+        # Nothing is estimated, so a reference set would go unread.
+        settings["reference_datasets"] = ()
+        return settings
     if not settings["no_reference"] and not settings["reference_datasets"]:
         raise ValueError(
             "strategy.params.subspace needs reference_datasets (a task NOT being "
@@ -409,6 +427,32 @@ def _bases(
         reference_datasets=settings["reference_datasets"],
         seed=seed,
     )
+    if settings["random_bases"]:
+        # Before the cache: these bases are free to make, and keying them off
+        # the same file as the solved ones would be one rename away from
+        # silently reading the wrong arm.
+        generator = torch.Generator().manual_seed(seed + 977)
+        log(f"random_bases ablation: Haar-random orthonormal bases, k={settings['k']}, "
+            f"no gradient statistics computed")
+        bases: dict[str, dict[str, torch.Tensor | None]] = {}
+        for name, param in matrices:
+            rows, columns = int(param.shape[0]), int(param.shape[1])
+            rank = sb.rank_for((rows, columns), settings["k"], settings["one_sided"])
+            entry: dict[str, torch.Tensor | None] = {
+                "basis": torch.linalg.qr(
+                    torch.randn(columns, rank, generator=generator)
+                )[0].to(device=device, dtype=torch.float32)
+            }
+            entry["output_basis"] = (
+                None
+                if settings["one_sided"]
+                else torch.linalg.qr(
+                    torch.randn(rows, rank, generator=generator)
+                )[0].to(device=device, dtype=torch.float32)
+            )
+            bases[name] = entry
+        return bases
+
     if not settings["rebuild"]:
         cached = sb.load_cached(path, matrices)
         if cached is not None:
