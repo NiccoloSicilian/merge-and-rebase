@@ -210,17 +210,33 @@ def build_model(
             raise ValueError(
                 f"unknown merge method {method!r}; available: {sorted(list_methods())}"
             ) from exc
-        tuned_states = [loader(task) for task in sorted(found)]
+        # fp32 on both sides, and float tensors only. The base is loaded in the
+        # evaluation dtype -- fp16 by default -- while an expert checkpoint is
+        # saved in fp32, and `assert_compatible` refuses the mismatch where the
+        # Task Arithmetic path never saw it because it cast as it subtracted.
+        # Casting the experts down instead would quantise the delta, which is a
+        # small correction to a large weight.
+        base_f32 = {
+            key: value.float() for key, value in base_state.items()
+            if value.is_floating_point()
+        }
+        tuned_states = [
+            {
+                key: value.float() for key, value in loader(task).items()
+                if value.is_floating_point()
+            }
+            for task in sorted(found)
+        ]
         log(f"{method} over {len(tuned_states)} experts at alpha={alpha}, "
             f"params={method_params or {}}")
         merged = impl.merge(
-            base=base_state,
+            base=base_f32,
             tuned=tuned_states,
             alpha=float(alpha),
             strict=False,
             method_params=dict(method_params or {}),
         )
-        del tuned_states
+        del tuned_states, base_f32
 
     model.load_state_dict(
         {k: (merged[k] if k in merged else v).to(v.dtype) for k, v in base_state.items()}
