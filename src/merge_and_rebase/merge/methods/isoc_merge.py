@@ -42,9 +42,17 @@ class IsoCMerge(DirectionMerge):
         # the operation to the part that does. None keeps every direction,
         # which is the published Iso-C.
         rank = method_params.get("rank", None)
-        rank = None if rank is None else int(rank)
-        if rank is not None and rank < 1:
-            raise ValueError("isoc_merge method_params['rank'] must be positive")
+        if isinstance(rank, str):
+            if rank.strip().lower() != "effective":
+                raise ValueError(
+                    "isoc_merge method_params['rank'] must be a positive integer "
+                    "or the string 'effective'"
+                )
+            rank = "effective"
+        elif rank is not None:
+            rank = int(rank)
+            if rank < 1:
+                raise ValueError("isoc_merge method_params['rank'] must be positive")
         if vector_1d_merge not in {"zero", "average"}:
             raise ValueError("isoc_merge method_params['vector_1d_merge'] must be 'zero' or 'average'.")
 
@@ -53,13 +61,14 @@ class IsoCMerge(DirectionMerge):
         deltas = [tv.delta for tv in tvs]
         keys = TaskVector.common_keys(base, deltas)
 
+        chosen: list[int] = []
         direction: TensorDict = {}
         for k in tqdm(keys, desc=f"Computing ISO-C directions - SVD Precision {torch.float64}"):
             b = base[k]
             if b.ndim == 2 and "text_projection" not in k:
-                direction[k] = self._isoc_delta(
-                    [d[k] for d in deltas], w=w, rank=rank
-                ).to(dtype=b.dtype, device=b.device)
+                value, used = self._isoc_delta([d[k] for d in deltas], w=w, rank=rank)
+                chosen.append(used)
+                direction[k] = value.to(dtype=b.dtype, device=b.device)
             elif b.ndim == 1 and vector_1d_merge == "average":
                 denom = float(w.sum().clamp_min(1e-12).item())
                 acc = torch.zeros_like(b)
@@ -68,24 +77,39 @@ class IsoCMerge(DirectionMerge):
                 direction[k] = (acc / denom).to(dtype=b.dtype, device=b.device)
             else:
                 direction[k] = torch.zeros_like(b)
+        if chosen:
+            o = sorted(chosen)
+            print(f"ISO-C truncation rank over {len(o)} matrices: "
+                  f"min {o[0]}, median {o[len(o) // 2]}, max {o[-1]}")
         return base, direction
 
     @staticmethod
     def _isoc_delta(
-        mats: list[torch.Tensor], w: torch.Tensor, rank: int | None = None
-    ) -> torch.Tensor:
+        mats: list[torch.Tensor], w: torch.Tensor, rank: int | str | None = None
+    ) -> tuple[torch.Tensor, int]:
         weighted = [float(wi) * m for wi, m in zip(w, mats, strict=False)]
         return IsoCMerge._isotropize(sum(weighted), rank=rank)
 
     @staticmethod
-    def _isotropize(mat: torch.Tensor, rank: int | None = None) -> torch.Tensor:
+    def _isotropize(
+        mat: torch.Tensor, rank: int | str | None = None
+    ) -> tuple[torch.Tensor, int]:
         u, s, v = torch.linalg.svd(mat.to(torch.float64), full_matrices=False)
+        if rank == "effective":
+            # Participation ratio of the squared spectrum: how many directions
+            # actually carry the summed update, rather than a budget fixed in
+            # advance. It equals the full rank for a flat spectrum and falls
+            # towards 1 when one direction dominates -- the regime where
+            # isotropisation does the most damage.
+            energy = s.pow(2)
+            rank = int(round(float(energy.sum() ** 2 / energy.pow(2).sum())))
+            rank = max(1, min(rank, int(s.numel())))
         if rank is not None and rank < s.numel():
             # The mean is taken over the kept values only: averaging in the
             # discarded tail would drag it down and shrink what survives.
             u, s, v = u[:, :rank], s[:rank], v[:rank, :]
         s_iso = torch.ones_like(s) * s.mean()
-        return (u @ torch.diag(s_iso) @ v).type_as(mat)
+        return (u @ torch.diag(s_iso) @ v).type_as(mat), int(s.numel())
 
 
 register(IsoCMerge())
