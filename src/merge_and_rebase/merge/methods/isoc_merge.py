@@ -35,6 +35,16 @@ class IsoCMerge(DirectionMerge):
         w = default_weights(len(tuned), weights)
         method_params = get_method_params(kwargs)
         vector_1d_merge = str(method_params.get("vector_1d_merge", "zero")).strip().lower()
+        # Truncate the summed delta to its leading `rank` directions before
+        # flattening the spectrum. Isotropisation raises every singular value
+        # to the mean, so on a decaying spectrum it inflates a long tail of
+        # directions that carried almost nothing; dropping them first confines
+        # the operation to the part that does. None keeps every direction,
+        # which is the published Iso-C.
+        rank = method_params.get("rank", None)
+        rank = None if rank is None else int(rank)
+        if rank is not None and rank < 1:
+            raise ValueError("isoc_merge method_params['rank'] must be positive")
         if vector_1d_merge not in {"zero", "average"}:
             raise ValueError("isoc_merge method_params['vector_1d_merge'] must be 'zero' or 'average'.")
 
@@ -47,7 +57,9 @@ class IsoCMerge(DirectionMerge):
         for k in tqdm(keys, desc=f"Computing ISO-C directions - SVD Precision {torch.float64}"):
             b = base[k]
             if b.ndim == 2 and "text_projection" not in k:
-                direction[k] = self._isoc_delta([d[k] for d in deltas], w=w).to(dtype=b.dtype, device=b.device)
+                direction[k] = self._isoc_delta(
+                    [d[k] for d in deltas], w=w, rank=rank
+                ).to(dtype=b.dtype, device=b.device)
             elif b.ndim == 1 and vector_1d_merge == "average":
                 denom = float(w.sum().clamp_min(1e-12).item())
                 acc = torch.zeros_like(b)
@@ -59,13 +71,19 @@ class IsoCMerge(DirectionMerge):
         return base, direction
 
     @staticmethod
-    def _isoc_delta(mats: list[torch.Tensor], w: torch.Tensor) -> torch.Tensor:
+    def _isoc_delta(
+        mats: list[torch.Tensor], w: torch.Tensor, rank: int | None = None
+    ) -> torch.Tensor:
         weighted = [float(wi) * m for wi, m in zip(w, mats, strict=False)]
-        return IsoCMerge._isotropize(sum(weighted))
+        return IsoCMerge._isotropize(sum(weighted), rank=rank)
 
     @staticmethod
-    def _isotropize(mat: torch.Tensor) -> torch.Tensor:
+    def _isotropize(mat: torch.Tensor, rank: int | None = None) -> torch.Tensor:
         u, s, v = torch.linalg.svd(mat.to(torch.float64), full_matrices=False)
+        if rank is not None and rank < s.numel():
+            # The mean is taken over the kept values only: averaging in the
+            # discarded tail would drag it down and shrink what survives.
+            u, s, v = u[:, :rank], s[:rank], v[:rank, :]
         s_iso = torch.ones_like(s) * s.mean()
         return (u @ torch.diag(s_iso) @ v).type_as(mat)
 
