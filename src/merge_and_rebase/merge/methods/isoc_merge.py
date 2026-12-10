@@ -95,6 +95,13 @@ class IsoCMerge(DirectionMerge):
         mat: torch.Tensor, rank: int | str | None = None
     ) -> tuple[torch.Tensor, int]:
         u, s, v = torch.linalg.svd(mat.to(torch.float64), full_matrices=False)
+        if s.numel() == 0 or float(s.max()) <= 0.0:
+            # Every expert left this tensor at the base value, so the summed
+            # delta is exactly zero: there is no spectrum to flatten, and the
+            # participation ratio below would be 0/0. Happens on the 2-D
+            # tensors the training set excludes, such as the positional
+            # embedding.
+            return torch.zeros_like(mat), 0
         if rank == "effective":
             # Participation ratio of the squared spectrum: how many directions
             # actually carry the summed update, rather than a budget fixed in
