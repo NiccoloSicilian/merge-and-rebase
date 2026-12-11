@@ -20,6 +20,7 @@ from merge_and_rebase.cli_args import add_logging_args, build_logging_overrides
 from merge_and_rebase.run_logging import default_summary_path, finish_with_error, merge_logging_config, start_run
 from merge_and_rebase.utils.helpers import parse_csv
 
+from ._cli_overrides import add_sweep_arguments, apply_sweep_overrides
 from ..data.text_loaders import (
     NLI_TASKS,
     NLITokenizedData,
@@ -1075,6 +1076,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("Runtime overrides (optional)")
     g.add_argument("--device", type=str, default=None, help="Override config device, e.g. cuda, cuda:0, cpu.")
+    add_sweep_arguments(g)
     add_logging_args(p)
 
     return p
@@ -1099,6 +1101,10 @@ def main() -> None:
 
         cfg_file = _load_config(args.text_config)
         common = _get_common_cfg(cfg_file)
+        # Before anything copies it: `global_cfg` and the per-task `task_cfg`
+        # are both deep copies, and every per-task value is read from the
+        # second one.
+        apply_sweep_overrides(common, args)
 
         tasks = resolve_tasks(args, cfg_file)
 

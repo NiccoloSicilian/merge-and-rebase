@@ -24,6 +24,7 @@ from merge_and_rebase.run_logging import default_summary_path, finish_with_error
 from merge_and_rebase.utils.helpers import parse_csv
 
 from ..data.vision_loaders import build_vision_loaders, load_hf_splits
+from ._cli_overrides import add_sweep_arguments, apply_sweep_overrides
 from ..eval.datasets.vision8_14_20 import SUITES, VISION_SUPPORTED_TASKS, _vision_spec
 from ..models.forward_modes import bind_training_forward_mode, normalize_forward_mode_params
 from ..models.openclip_classifier import OpenClipBuildConfig, OpenClipClassifier
@@ -1486,15 +1487,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("Runtime overrides (optional)")
     g.add_argument("--device", type=str, default=None, help="Override config device, e.g. cuda, cuda:0, cpu, mps.")
-    g.add_argument(
-        "--k",
-        type=int,
-        default=None,
-        help="Override strategy.params.subspace.k. Rescales train.lr to hold "
-             "the step scale fixed unless --lr is also given.",
-    )
-    g.add_argument("--lr", type=float, default=None, help="Override common.train.lr.")
-    g.add_argument("--out-dir", type=str, default=None, help="Override common.output.out_dir.")
+    add_sweep_arguments(g)
     g.add_argument(
         "--train-preprocess",
         type=str,
@@ -1727,55 +1720,6 @@ def _build_skipped_existing_task_summary(
     }
 
 
-def _apply_sweep_overrides(global_cfg: dict[str, Any], args: Any) -> None:
-    """Apply --k / --lr / --out-dir onto the loaded config, in place.
-
-    The three are independent: ``--k`` changes the rank and nothing else. The
-    learning rate belongs with it -- AdamW displaces each coordinate by about
-    the rate whatever the gradient scale, so a k x k core puts ||Delta|| at
-    roughly lr * k -- but which rate a sweep should use is the caller's call,
-    not this function's, so it is passed rather than derived.
-    """
-
-    applied: list[str] = []
-
-    if getattr(args, "out_dir", None) is not None:
-        global_cfg.setdefault("output", {})["out_dir"] = str(args.out_dir)
-        applied.append(f"out_dir={args.out_dir}")
-
-    if getattr(args, "lr", None) is not None:
-        global_cfg.setdefault("train", {})["lr"] = float(args.lr)
-        applied.append(f"lr={float(args.lr):g}")
-
-    if getattr(args, "k", None) is not None:
-        subspace = (
-            global_cfg.setdefault("strategy", {})
-            .setdefault("params", {})
-            .setdefault("subspace", {})
-        )
-        k_cfg = int(subspace.get("k", 64))
-        k_new = int(args.k)
-        if k_new < 1:
-            raise ValueError("--k must be positive")
-        subspace["k"] = k_new
-        applied.append(f"k={k_new}")
-        if k_new != k_cfg and getattr(args, "out_dir", None) is None:
-            # The basis cache keys on k, so bases never collide; checkpoints
-            # key on nothing but the task, so they do. A sweep arm run without
-            # --out-dir overwrites whatever is already in that directory.
-            print(
-                f"WARNING: --k {k_new} without --out-dir. Checkpoints will "
-                f"overwrite the k={k_cfg} run in "
-                f"{global_cfg.get('output', {}).get('out_dir', '?')}"
-            )
-
-    # Printed because a silently dropped override is the failure mode here:
-    # the run completes, writes to the config's directory at the config's
-    # settings, and reads as a successful experiment of the wrong thing.
-    if applied:
-        print("CLI overrides applied: " + ", ".join(applied))
-
-
 def main() -> None:
     run_logger = None
     try:
@@ -1788,7 +1732,7 @@ def main() -> None:
         # `task_cfg` are deep copies of `common`, so overriding the copy would
         # leave every per-task value -- rank, learning rate, out_dir -- reading
         # the file and silently discarding the flags.
-        _apply_sweep_overrides(common, args)
+        apply_sweep_overrides(common, args)
         if str(_get(common, "backbone.name", "openclip")).lower() == "dinov2":
             from ._dinov2 import run_training
 
