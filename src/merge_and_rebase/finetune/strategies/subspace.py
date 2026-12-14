@@ -100,6 +100,7 @@ class SubspaceFinetune:
         warmup_length: int,
         scheduler_name: str = "cosine",
         optimizer: str = "adamw",
+        optimizer_cfg: dict | None = None,
         steps: int,
         device: torch.device,
         strategy_cfg: dict | None = None,
@@ -213,7 +214,7 @@ class SubspaceFinetune:
         opt_params = list(cores) + extra
         if not opt_params:
             raise RuntimeError("subspace strategy produced zero trainable parameters.")
-        opt = build_optimizer(opt_params, optimizer, lr, weight_decay)
+        opt = build_optimizer(opt_params, optimizer, lr, weight_decay, optimizer_cfg)
         scheduler = build_lr_scheduler(
             opt, name=scheduler_name, base_lrs=lr, warmup_length=warmup_length, steps=steps
         )

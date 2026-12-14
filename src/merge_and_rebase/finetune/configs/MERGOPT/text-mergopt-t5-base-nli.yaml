@@ -1,0 +1,97 @@
+# MergOPT: a merge-aware optimizer (ICLR 2026).
+#
+# The text counterpart of `MERGOPT/vision-mergopt-*.yaml`: only
+# `train.optimizer` differs from `text.yaml`, so the six NLI experts this
+# produces are comparable to the AdamW ones one preset over.
+#
+# `b` is the scale of a typical task-vector entry, so it has to be retuned per
+# backbone and learning rate; 5e-4 is the value the paper reports for its LLM
+# experts at lr 2e-5, and this preset trains four times slower than that.
+common:
+  seed: 42
+  deterministic: false
+
+  device: cuda
+  dtype: fp32
+
+  backbone:
+    name: hf_text
+    model_name_or_path: google/t5-v1_1-base
+    model_arch: auto
+    model_kind: sequence_classification
+    num_labels: 3
+    trust_remote_code: false
+    use_fast_tokenizer: true
+
+  data:
+    batch_size: 4
+    num_workers: 4
+    # max_length: 512
+
+  train:
+    epochs: 3
+    optimizer:
+      name: mergopt
+      base: adamw             # the optimizer that applies the update
+      mu: 0.0                 # Laplace location of the merge offset
+      b: 5.0e-4               # Laplace scale; tune this one
+      k_max: 6                # experts simulated per step, drawn from 1..k_max
+      alpha_set: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]   # merging coefficients
+    lr: 5.0e-6
+    weight_decay: 0.01
+    accumulate_grad_batches: 32
+    lr_scheduler:
+      name: cosine
+      warmup_steps: 200
+    grad_clip_norm: 1.0
+    early_stopping: false
+    early_stopping_patience: 5
+
+  strategy:
+    name: full
+
+  output:
+    out_dir: src/checkpoints/mergopt_text_nli
+    save_format: full             # full | head | peft
+    save_last_epoch: false
+    extract_heads: true
+
+  logging:
+    use_wandb: false
+    project: null
+    entity: null
+    tags:
+      - mergopt
+      - nli
+    mode: online
+    local_log_dir: null
+    log_every_n_steps: 50
+    run_name: null
+
+datasets_order:
+  - snli
+  - mnli
+  - sick
+  - qnli
+  - rte
+  - scitail
+
+datasets:
+  snli:
+    train:
+      epochs: 3
+  mnli:
+    train:
+      epochs: 3
+  sick:
+    train:
+      epochs: 20
+  qnli:
+    train:
+      epochs: 3
+  rte:
+    train:
+      epochs: 50
+  scitail:
+    train:
+      epochs: 50

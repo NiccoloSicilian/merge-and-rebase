@@ -54,6 +54,7 @@ from .reference_tasks import (
 from .reference_tasks import (
     validate_vision_tasks as _validate_vision_tasks_shared,
 )
+from .optimizers import perturb_merge_aware_optimizers, restore_merge_aware_optimizers
 from .regularizers.base import (
     BatchOverride,
     checkpoint_payload_from_prepared,
@@ -462,6 +463,7 @@ def train_task(
     epochs: int,
     lr: float,
     optimizer_name: str = "adamw",
+    optimizer_cfg: dict | None = None,
     weight_decay: float,
     dense_lr: float | None = None,
     warmup_length: int,
@@ -899,6 +901,7 @@ def train_task(
         warmup_length=warmup_length,
         scheduler_name=scheduler_name,
         optimizer=optimizer_name,
+        optimizer_cfg=optimizer_cfg,
         steps=total_steps,
         device=dev,
         peft_cfg=peft_cfg,
@@ -1128,6 +1131,12 @@ def train_task(
                 if window_batch_count == 0:
                     remaining = train_batches - i
                     window_size = min(accumulate_grad_batches, remaining)
+                    # A merge-aware optimizer wants this window's gradients
+                    # measured at merge-shifted weights; the step below puts the
+                    # clean weights back before it updates them.
+                    perturb_merge_aware_optimizers(
+                        bundle.optimizer for bundle in optimizer_bundles
+                    )
                 x = x.to(dev, non_blocking=True)
                 y = y.to(dev, non_blocking=True)
 
@@ -1267,6 +1276,10 @@ def train_task(
                 if regularizer_impl is not None:
                     postfix["reg"] = f"{float(reg_loss.item()):.2e}"
                 pbar.set_postfix(postfix)
+
+        # An unfinished accumulation window would leave the merge offset on the
+        # weights, and validation below would score the perturbed model.
+        restore_merge_aware_optimizers(bundle.optimizer for bundle in optimizer_bundles)
 
         # val/test
         set_linear_attention_ramp_step(model, step=global_update_step)
@@ -1428,6 +1441,7 @@ def train_task(
             "epochs": int(epochs),
             "lr": float(lr),
             "optimizer": str(optimizer_name),
+            "optimizer_params": dict(optimizer_cfg or {}),
             "weight_decay": float(weight_decay),
             # "scheduler": strategy_impl.__name__,
             "warmup_length": int(warmup_length),
@@ -1897,6 +1911,8 @@ def main() -> None:
             lr = float(_get(task_cfg, "train.lr", 1e-4))
             dense_lr = _resolve_dense_lr(task_cfg, default_lr=lr)
             optimizer_name = str(_get(task_cfg, "train.optimizer.name", "adamw"))
+            optimizer_cfg_raw = _get(task_cfg, "train.optimizer", None)
+            optimizer_cfg = dict(optimizer_cfg_raw) if isinstance(optimizer_cfg_raw, dict) else {}
             weight_decay = float(_get(task_cfg, "train.weight_decay", 0.0))
             max_train_batches_raw = _get(task_cfg, "train.max_train_batches", None)
             max_train_batches = None if max_train_batches_raw is None else int(max_train_batches_raw)
@@ -1926,6 +1942,10 @@ def main() -> None:
             )
             seed = int(_get(task_cfg, "seed", 42))
             split_seed = int(_get(task_cfg, "data.split_seed", seed))
+            # A merge-aware optimizer draws its perturbation from a private
+            # generator, so without a seed of its own it would be the one part
+            # of the run the run seed does not reach.
+            optimizer_cfg.setdefault("seed", seed)
             early_stopping = bool(_get(task_cfg, "train.early_stopping", False))
             early_stopping_patience = int(_get(task_cfg, "train.early_stopping_patience", 5))
 
@@ -1966,6 +1986,7 @@ def main() -> None:
                     "dense_lr": dense_lr,
                     "max_train_batches": max_train_batches,
                     "optimizer_name": optimizer_name,
+                    "optimizer_cfg": optimizer_cfg,
                     "weight_decay": weight_decay,
                     "warmup_length": int(_get(task_cfg, "train.lr_scheduler.warmup_steps", 500)),
                     "scheduler_name": str(_get(task_cfg, "train.lr_scheduler.name", "cosine")),

@@ -30,7 +30,9 @@ from ..data.text_loaders import (
 )
 from ..models.text_lm import TextBuildConfig, TextLM
 from .forward_mode import apply_training_forward_mode, resolve_training_forward_mode
+from .optimizers import perturb_merge_aware_optimizers, restore_merge_aware_optimizers
 from .schedulers import build_lr_scheduler
+from .strategies.base import build_optimizer
 
 NLI_SUITES: dict[str, tuple[str, ...]] = {
     "nli6": tuple(NLI_TASKS),
@@ -393,7 +395,13 @@ def _build_task_loaders(
     return train_loader, val_loader, test_loader, meta
 
 
-def _optimizer_from_name(params, name: str, lr: float, weight_decay: float) -> optim.Optimizer:
+def _optimizer_from_name(
+    params,
+    name: str,
+    lr: float,
+    weight_decay: float,
+    optimizer_cfg: dict | None = None,
+) -> optim.Optimizer:
     opt = str(name).strip().lower()
     if opt == "sgd":
         return optim.SGD(params, lr=lr, weight_decay=weight_decay, momentum=0.9)
@@ -401,6 +409,8 @@ def _optimizer_from_name(params, name: str, lr: float, weight_decay: float) -> o
         return optim.Adam(params, lr=lr, weight_decay=weight_decay)
     if opt == "adamw":
         return optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+    if opt == "mergopt":
+        return build_optimizer(params, opt, lr, weight_decay, optimizer_cfg)
     raise ValueError(f"Unknown optimizer: {name}")
 
 
@@ -427,6 +437,7 @@ def _configure_text_strategy(
     strategy: str,
     strategy_cfg: dict[str, Any] | None,
     optimizer_name: str,
+    optimizer_cfg: dict[str, Any] | None = None,
     lr: float,
     weight_decay: float,
     warmup_length: int,
@@ -549,7 +560,7 @@ def _configure_text_strategy(
     if len(trainable_params) == 0:
         raise RuntimeError(f"Strategy '{name}' produced zero trainable parameters.")
 
-    opt = _optimizer_from_name(trainable_params, optimizer_name, lr, weight_decay)
+    opt = _optimizer_from_name(trainable_params, optimizer_name, lr, weight_decay, optimizer_cfg)
     scheduler = build_lr_scheduler(
         opt,
         name=scheduler_name,
@@ -682,6 +693,7 @@ def train_task(
     warmup_length: int,
     scheduler_name: str = "cosine",
     optimizer_name: str,
+    optimizer_cfg: dict[str, Any] | None = None,
     clip_grad_norm: float,
     accumulate_grad_batches: int,
     batch_size: int,
@@ -769,6 +781,7 @@ def train_task(
         strategy=strategy,
         strategy_cfg=strategy_cfg,
         optimizer_name=optimizer_name,
+        optimizer_cfg=optimizer_cfg,
         lr=lr,
         weight_decay=weight_decay,
         warmup_length=warmup_length,
@@ -884,6 +897,10 @@ def train_task(
                 if window_batch_count == 0:
                     remaining = len(train_loader.loader) - i
                     window_size = min(accumulate_grad_batches, remaining)
+                    # A merge-aware optimizer wants this window's gradients
+                    # measured at merge-shifted weights; the step below puts the
+                    # clean weights back before it updates them.
+                    perturb_merge_aware_optimizers([opt])
 
                 input_ids = batch["input_ids"].to(dev, non_blocking=True)
                 attention_mask = batch.get("attention_mask", None)
@@ -936,6 +953,10 @@ def train_task(
                             "epoch": int(epoch),
                         },
                     )
+
+        # An unfinished accumulation window would leave the merge offset on the
+        # weights, and the scores below would describe the perturbed model.
+        restore_merge_aware_optimizers([opt])
 
         score_fn = _causal_neg_loss if is_causal else _top1
         val_acc = score_fn(model, val_loader.loader, str(dev))
@@ -1032,6 +1053,7 @@ def train_task(
             "lr": float(lr),
             "weight_decay": float(weight_decay),
             "optimizer": str(optimizer_name),
+            "optimizer_params": dict(optimizer_cfg or {}),
             "warmup_length": int(warmup_length),
             "clip_grad_norm": float(clip_grad_norm),
             "accumulate_grad_batches": int(accumulate_grad_batches),
@@ -1237,6 +1259,8 @@ def main() -> None:
                 )
 
             optimizer_name = str(_get(task_cfg, "train.optimizer.name", "adamw"))
+            optimizer_cfg_raw = _get(task_cfg, "train.optimizer", None)
+            optimizer_cfg = dict(optimizer_cfg_raw) if isinstance(optimizer_cfg_raw, dict) else {}
             lr = float(_get(task_cfg, "train.lr", 1e-4))
             weight_decay = float(_get(task_cfg, "train.weight_decay", 0.0))
             warmup_length = int(_get(task_cfg, "train.lr_scheduler.warmup_steps", 500))
@@ -1268,6 +1292,10 @@ def main() -> None:
                 head_num_labels = int(task_num_labels)
 
             seed = int(_get(task_cfg, "seed", 42))
+            # A merge-aware optimizer draws its perturbation from a private
+            # generator, so without a seed of its own it would be the one part
+            # of the run the run seed does not reach.
+            optimizer_cfg.setdefault("seed", seed)
             early_stopping = bool(_get(task_cfg, "train.early_stopping", False))
             early_stopping_patience = int(_get(task_cfg, "train.early_stopping_patience", 5))
 
@@ -1313,6 +1341,7 @@ def main() -> None:
                 warmup_length=warmup_length,
                 scheduler_name=scheduler_name,
                 optimizer_name=optimizer_name,
+                optimizer_cfg=optimizer_cfg,
                 clip_grad_norm=clip_grad_norm,
                 accumulate_grad_batches=accumulate_grad_batches,
                 batch_size=batch_size,

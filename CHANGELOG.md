@@ -7,6 +7,14 @@ listed under "Declared changes" in `tests/golden/HASHES.md`. Results of default 
 unless a change below says otherwise.
 
 ### New
+- **MergOPT** (`train.optimizer.name: "mergopt"`), the merge-aware optimizer of
+  [MergOPT: A Merge-Aware Optimizer for Robust Model Merging](https://openreview.net/forum?id=C21rz8mo65) (ICLR 2026).
+  Each update step displaces the weights by `(k * alpha - 1) * z`, with `z ~ Laplace(mu, b)`, `k` drawn from
+  `1..k_max` and `alpha` from `alpha_set`, measures the gradient there, and applies the update at the unperturbed
+  weights. It wraps a plain optimizer (`train.optimizer.base`, default `adamw`) and composes with every strategy;
+  the vision and text loops draw one offset per optimizer step. Presets in
+  `finetune/configs/MERGOPT/`, implementation in `finetune/optimizers/mergopt.py`, documented in
+  `docs/fine-tuning.md`. Default optimizer behaviour is unchanged.
 - DINOv2 classification through the existing vision training and merge commands: joint fine-tuning, frozen-backbone
   linear probing, and classifier-then-backbone training; per-task heads are retained during backbone merging.
   Vision8/14/20 examples, normalized validation alpha search, self-contained merged inference checkpoints, and

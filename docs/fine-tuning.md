@@ -18,7 +18,8 @@ Available strategies are `full`, `linear_probe`, `peft_lora`, and `subspace`. Fo
 
 ### Fine-tuning methods
 
-A method combines three blocks of `common.strategy` (plus an optional `common.regularization`):
+A method combines three blocks of `common.strategy` (plus an optional `common.regularization`, and
+optionally a merge-aware optimizer):
 
 | Key | Values |
 |-----|--------|
@@ -27,6 +28,7 @@ A method combines three blocks of `common.strategy` (plus an optional `common.re
 | `strategy.params.parameterization` | `weights` (default), `delta`; implied by `subspace` |
 | `strategy.params.trainable_params` | `all_trainable` (default), `regularized_only` |
 | `regularization.name` | `distillation`, `kfac_ggn`, `ekfac_ggn`, `composite` |
+| `train.optimizer.name` | `adamw` (default), `sgd`, `adam`, `muon`, `mergopt` |
 
 Every method uses the same entrypoint. Only the config changes:
 
@@ -44,6 +46,59 @@ python -m merge_and_rebase.finetune.train_vision --vision-config <config.yaml> -
 python -m merge_and_rebase.finetune.train_vision \
   --vision-config src/merge_and_rebase/finetune/configs/TAK/vision-tak-kfac-vitb32-vision8.yaml
 ```
+
+**MergOPT (`configs/MERGOPT/`).** A merge-aware *optimizer* rather than a
+strategy or a regularizer: the only thing that changes against `vision.yaml` is
+`train.optimizer`, so what it buys is attributable to the optimizer alone.
+
+Merging an expert back into a pool is, seen from that expert, an additive shift
+of its own weights. Under task arithmetic the merge of k experts is
+θ₀ + α·Σⱼ τⱼ, while the expert itself sits at θᵢ = θ₀ + τᵢ, so the shift it
+suffers is (α − 1)·τᵢ + α·Σⱼ≠ᵢ τⱼ. Treating the task vectors as draws of one
+random variable z collapses that to (k·α − 1)·z — a single scalar, set by how
+many experts are merged and at what coefficient, times a draw from the
+distribution of task-vector entries. Entries of z are modelled as Laplace, the
+shape fine-tuning updates actually take: sharply peaked at zero with heavy
+tails.
+
+Each update step therefore draws k from 1..`k_max` and α from `alpha_set`,
+displaces the weights by (k·α − 1)·z with z ~ Laplace(`mu`, `b`), measures the
+gradient there, and applies the update at the *unperturbed* weights. It is SAM's
+two-point scheme with the ascent step replaced by a merge-offset draw, and
+because that draw does not depend on the gradient it can be applied before the
+forward pass instead of between two of them — one forward/backward per step, not
+two. One offset is drawn per optimizer step, so under
+`accumulate_grad_batches > 1` the whole window shares it. The cost is one extra
+copy of the trainable parameters while a perturbation is pending.
+
+| `train.optimizer` key | Default | Meaning |
+|---|---|---|
+| `name` | — | `mergopt` to enable it |
+| `base` | `adamw` | The optimizer that applies the update; any plain name (`sgd`, `adam`, `adamw`, `muon`) |
+| `mu` | `0.0` | Laplace location of the merge offset |
+| `b` | `5e-4` | Laplace scale |
+| `k_max` | `7` | Experts simulated per step, drawn from 1..`k_max` |
+| `alpha_set` | `[0.1, …, 0.6]` | Merging coefficients drawn from, uniformly |
+| `seed` | run `seed` | Seeds a private generator, so the offset does not consume the global RNG stream and leave data order depending on whether MergOPT is on |
+
+`b` is the one value worth tuning: it is the scale of a typical task-vector
+entry, so it does not transfer across backbones or learning rates. Too small and
+the perturbation is noise; too large and it drowns the task gradient. The
+presets set `k_max` to the size of the suite and leave the rest at the paper's
+values.
+
+```bash
+python -m merge_and_rebase.finetune.train_vision \
+  --vision-config src/merge_and_rebase/finetune/configs/MERGOPT/vision-mergopt-vitb32-vision8.yaml
+python -m merge_and_rebase.finetune.train_text \
+  --text-config src/merge_and_rebase/finetune/configs/MERGOPT/text-mergopt-t5-base-nli.yaml
+```
+
+`mergopt` composes with the strategies rather than replacing them: it wraps
+whatever parameters `strategy.name` left trainable, so `peft_lora` and
+`subspace` take it too. The resulting checkpoints are ordinary task vectors and
+merge with `merge_and_rebase.eval.vision_merge` unchanged — the point of the
+method is that they merge *better*, not differently.
 
 **Distillation.** The `distillation` regularizer adds an MSE (or another loss) between student and teacher activations at the configured `locations`, for example `image_features`. The teacher is either `frozen` (pretrained or `initialization.checkpoint`) or `online`: it is trained alongside the student, with its own `strategy`, `train`, and optional nested `regularization`. With `along_path.enabled`, the student is evaluated at θ₀ + α·τ, where α is sampled from `alpha_range`. Under `sampling: curriculum`, the interval starts at α = 1 and widens during training. Under `sampling: uniform`, α is drawn uniformly from the full range. This keeps the model well-behaved when the task vector is rescaled.
 

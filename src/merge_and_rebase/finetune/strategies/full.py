@@ -29,6 +29,7 @@ class FullFinetune:
         warmup_length: int,
         scheduler_name: str = "cosine",
         optimizer: str = "adamw",
+        optimizer_cfg: dict | None = None,
         steps: int,
         device: torch.device,
         strategy_cfg: dict | None = None,
@@ -75,7 +76,7 @@ class FullFinetune:
         if not opt_params:
             raise RuntimeError("full strategy produced zero trainable parameters.")
 
-        opt = build_optimizer(opt_params, optimizer, lr, weight_decay)
+        opt = build_optimizer(opt_params, optimizer, lr, weight_decay, optimizer_cfg)
         scheduler = build_lr_scheduler(
             opt,
             name=scheduler_name,

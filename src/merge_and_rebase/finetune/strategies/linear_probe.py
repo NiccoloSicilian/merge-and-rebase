@@ -26,6 +26,7 @@ class LinearProbe:
         warmup_length: int,
         scheduler_name: str = "cosine",
         optimizer: str = "adamw",
+        optimizer_cfg: dict | None = None,
         steps: int,
         device: torch.device,
         **kwargs,
@@ -49,7 +50,7 @@ class LinearProbe:
         model.to(device)
 
         trainable_params = [p for p in model.parameters() if p.requires_grad]
-        opt = build_optimizer(trainable_params, optimizer, lr, weight_decay)
+        opt = build_optimizer(trainable_params, optimizer, lr, weight_decay, optimizer_cfg)
         scheduler = build_lr_scheduler(
             opt,
             name=scheduler_name,

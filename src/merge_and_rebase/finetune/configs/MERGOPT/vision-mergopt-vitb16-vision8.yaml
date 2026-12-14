@@ -1,0 +1,109 @@
+# MergOPT: a merge-aware optimizer (ICLR 2026).
+#
+# Standard fine-tuning, with the optimizer wrapped so that every update step
+# measures its gradient at merge-shifted weights: the parameters are displaced
+# by (k * alpha - 1) * z with z ~ Laplace(mu, b), k experts drawn from
+# 1..k_max and alpha drawn from alpha_set, then restored before the base
+# optimizer applies the update. Only `train.optimizer` differs from
+# `vision.yaml`; everything else is the standard preset, so the gain is
+# attributable to the optimizer alone.
+#
+# `b` is the one value worth tuning. It is the scale of a typical task-vector
+# entry, so it does not transfer across backbones or learning rates: too small
+# and the perturbation is noise, too large and it drowns the task gradient.
+common:
+  seed: 42
+  deterministic: false
+
+  device: cuda
+  dtype: fp32
+
+  backbone:
+    name: openclip
+    clip_model: ViT-B-16
+    clip_pretrained: openai
+
+  data:
+    batch_size: 128
+    num_workers: 6
+    val_fraction: 0.1
+    pin_memory: true
+
+  train:
+    epochs: null              # fallback if a dataset doesn't specify it
+    optimizer:
+      name: mergopt
+      base: adamw             # the optimizer that applies the update
+      mu: 0.0                 # Laplace location of the merge offset
+      b: 5.0e-4               # Laplace scale; tune this one
+      k_max: 8                # experts simulated per step, drawn from 1..k_max
+      alpha_set: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]   # merging coefficients
+    lr: 1.0e-5
+    weight_decay: 0.1
+    accumulate_grad_batches: 1 # should be 128 / batch_size to simulate batch size of 128
+    lr_scheduler:
+      name: cosine              # cosine | linear | constant
+    grad_clip_norm: 1.0
+    early_stopping: false
+    early_stopping_patience: 5
+
+  strategy:
+    name: full                # full | linear_probe | peft_lora | subspace
+    forward_mode: standard    # standard | linearized_ntk
+    forward_mode_params:
+      linearized_feature_normalization: true
+    params: {}
+
+  output:
+    out_dir: src/checkpoints/mergopt_vision8
+    save_format: full         # full | head
+    save_last_epoch: true
+
+  logging:
+    use_wandb: false
+    project: null
+    entity: null
+    tags:
+      - mergopt
+      - vision8
+    mode: online              # online | offline | disabled
+    local_log_dir: null
+    log_every_n_steps: 50
+    run_name: null
+
+# Datasets this suite covers, and the epoch budget each one gets.
+datasets_order:
+  - SUN397
+  - Cars
+  - RESISC45
+  - EuroSAT
+  - SVHN
+  - GTSRB
+  - MNIST
+  - DTD
+
+datasets:
+  SUN397:
+    train:
+      epochs: 14
+  Cars:
+    train:
+      epochs: 35
+  RESISC45:
+    train:
+      epochs: 15
+  EuroSAT:
+    train:
+      epochs: 12
+  SVHN:
+    train:
+      epochs: 4
+  GTSRB:
+    train:
+      epochs: 11
+  MNIST:
+    train:
+      epochs: 5
+  DTD:
+    train:
+      epochs: 76

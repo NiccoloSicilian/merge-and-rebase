@@ -163,6 +163,7 @@ class PeftLoraVision:
         warmup_length: int,
         scheduler_name: str = "cosine",
         optimizer: str = "adamw",
+        optimizer_cfg: dict | None = None,
         steps: int,
         device: torch.device,
         peft_cfg: dict[str, Any] | None = None,
@@ -410,7 +411,7 @@ class PeftLoraVision:
             )
             base_lrs.append(float(lr))
 
-        opt = build_optimizer(optimizer_param_groups, optimizer, lr, weight_decay)
+        opt = build_optimizer(optimizer_param_groups, optimizer, lr, weight_decay, optimizer_cfg)
         scheduler = build_lr_scheduler(
             opt,
             name=scheduler_name,
