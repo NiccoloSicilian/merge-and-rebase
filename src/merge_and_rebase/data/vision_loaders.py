@@ -268,18 +268,66 @@ def _imagenet21kp_classnames_from_tree() -> list[str]:
     return classnames
 
 
+#: Columns a webdataset shard may carry the image under, most specific first.
+_WDS_IMAGE_COLUMNS = ("jpg", "jpeg", "png", "webp", "img")
+#: Columns a webdataset shard may carry the integer label under.
+_WDS_LABEL_COLUMNS = ("cls", "class")
+
+
 def _fix_special_dataset_columns(path: str, splits: dict[str, HFDataset]) -> dict[str, HFDataset]:
-    if path != "clip-benchmark/wds_fer2013":
+    """Rename the ``clip-benchmark/wds_*`` mirrors onto the loader's ``image``/``label`` contract.
+
+    These repos store the shard member names verbatim -- ``jpg`` and ``cls``, plus webdataset's
+    ``__key__``/``__url__`` bookkeeping -- so :class:`HFVisionDataset` would look up ``ex["image"]``
+    and raise ``KeyError``. The columns are detected rather than hardcoded per repo: the family uses
+    whichever extension the shards were written with, and a new mirror should not need a new branch.
+    """
+
+    if not path.startswith("clip-benchmark/wds_"):
         return splits
 
-    # FER2013 webdataset wrapper used in some CLIP benchmarks.
-    # Produces keys: image, label
     fixed_out = {}
     for k, v in splits.items():
-        v = v.remove_columns([c for c in ["__key__", "__url__"] if c in v.column_names])
-        v = v.rename_columns({"jpg": "image", "cls": "label"})
+        columns = set(v.column_names)
+        renames = {}
+        if "image" not in columns:
+            image_column = next((c for c in _WDS_IMAGE_COLUMNS if c in columns), None)
+            if image_column is None:
+                raise ValueError(
+                    f"Webdataset mirror '{path}' split '{k}' has no image column. "
+                    f"Looked for {('image', *_WDS_IMAGE_COLUMNS)} in {sorted(columns)}."
+                )
+            renames[image_column] = "image"
+        if "label" not in columns:
+            label_column = next((c for c in _WDS_LABEL_COLUMNS if c in columns), None)
+            if label_column is None:
+                raise ValueError(
+                    f"Webdataset mirror '{path}' split '{k}' has no label column. "
+                    f"Looked for {('label', *_WDS_LABEL_COLUMNS)} in {sorted(columns)}."
+                )
+            renames[label_column] = "label"
+
+        v = v.remove_columns([c for c in ("__key__", "__url__") if c in columns])
+        if renames:
+            v = v.rename_columns(renames)
         fixed_out[k] = v
     return fixed_out
+
+
+def _imagenet1k_classnames() -> Sequence[str]:
+    """The 1000 ImageNet classnames in label-index order, from OpenCLIP.
+
+    The ``clip-benchmark/wds_imagenet1k`` mirror types ``cls`` as a plain ``int64`` rather than a
+    ``ClassLabel``, so there are no names to read off the features. OpenCLIP ships the canonical
+    list its own zero-shot benchmark uses, and it is already a dependency here.
+    """
+
+    from open_clip.zero_shot_metadata import IMAGENET_CLASSNAMES
+
+    names = list(IMAGENET_CLASSNAMES)
+    if len(names) != 1000:
+        raise ValueError(f"Expected 1000 ImageNet classnames from OpenCLIP, got {len(names)}.")
+    return names
 
 
 def load_hf_splits(
@@ -466,6 +514,13 @@ def build_vision_loaders(
             classnames_overrides = ["lymph node", "lymph node containing metastatic tumor tissue"]
         elif hf_path == "clip-benchmark/wds_fer2013":
             classnames_overrides = ["angry", "disgusted", "fearful", "happy", "neutral", "sad", "surprised"]
+        elif hf_path == "clip-benchmark/wds_imagenet1k":
+            try:
+                classnames_overrides = _imagenet1k_classnames()
+            except Exception:
+                if strict_classnames:
+                    raise
+                classnames_overrides = None
         elif hf_path == "timm/imagenet-w21-p":
             try:
                 classnames_overrides = _imagenet21kp_classnames_from_tree()

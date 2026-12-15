@@ -249,6 +249,7 @@ dataset_to_template = {
     "MNIST": mnist_template,
     "ImageNet": imagenet_template,
     "ImageNet1K": imagenet_template,
+    "ImageNet1KWds": imagenet_template,
     "ImageNet21KP": imagenet_template,
     "RESISC45": resisc45_template,
     "STL10": stl10_template,
