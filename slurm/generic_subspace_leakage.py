@@ -112,6 +112,39 @@ def build_model(
     return model, cfg
 
 
+def find_checkpoint(root: Path, stem: str, task: str, args: argparse.Namespace) -> Path:
+    """Locate a task's checkpoint under ``root``.
+
+    ``train_vision`` writes ``<out_dir>/<model_name>/<pretrained>/<task>/<stem>_<kind>.pt``
+    (``_task_checkpoint_paths``), so the backbone segments sit between the root and the task. The
+    canonical path is tried first and a recursive search backs it up, because a run whose
+    ``output.out_dir`` already named the backbone nests differently.
+    """
+
+    wanted = stem if stem.endswith(".pt") else f"{stem}.pt"
+    canonical = root / args.clip_model / args.clip_pretrained / task / wanted
+    if canonical.exists():
+        return canonical
+
+    matches = sorted(c for c in root.rglob(wanted) if task in c.parts)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise FileNotFoundError(
+            f"{task}: {len(matches)} files named {wanted} under {root}; narrow --{'baseline' if 'ftall' in str(root) else 'method'}-root. "
+            f"Found: {[str(m) for m in matches[:5]]}"
+        )
+
+    available = sorted(str(c.relative_to(root)) for c in root.rglob("*.pt"))
+    raise FileNotFoundError(
+        f"no checkpoint for {task} under {root}.\n"
+        f"  tried: {canonical}\n"
+        f"  the root actually holds {len(available)} .pt files"
+        + (f", e.g. {available[:8]}" if available else " (none at all)")
+        + "\n  pass the right --*-stem (the filename, e.g. full_last_ep.pt or subspace_last_ep.pt)"
+    )
+
+
 def head_classnames(args: argparse.Namespace, tasks: list[str]) -> tuple[list[str], str]:
     """Which output space the reference Jacobian is probed through.
 
@@ -123,9 +156,7 @@ def head_classnames(args: argparse.Namespace, tasks: list[str]) -> tuple[list[st
 
     if args.head == "imagenet":
         return list(_imagenet1k_classnames()), "ImageNet1K"
-    path = Path(args.baseline_root) / tasks[0] / args.baseline_stem
-    if not path.exists():
-        raise FileNotFoundError(f"--head task needs {path} to read its classnames from")
+    path = find_checkpoint(Path(args.baseline_root), args.baseline_stem, tasks[0], args)
     blob = torch.load(path, map_location="cpu", weights_only=False)
     names = blob.get("classnames") if isinstance(blob, dict) else None
     if not names:
@@ -267,7 +298,12 @@ def leakage(
 
 
 def load_task_vector(
-    root: Path, stem: str, task: str, base_sd: dict[str, torch.Tensor], matrices: list[tuple[str, nn.Parameter]]
+    root: Path,
+    stem: str,
+    task: str,
+    base_sd: dict[str, torch.Tensor],
+    matrices: list[tuple[str, nn.Parameter]],
+    args: argparse.Namespace,
 ) -> dict[str, torch.Tensor]:
     """``Delta = W_ft - W_0`` per matrix, from a ``save_format: full`` checkpoint.
 
@@ -275,23 +311,21 @@ def load_task_vector(
     read exactly the same way here.
     """
 
-    candidates = [root / task / stem, root / task / f"{task}_{stem}", root / stem]
-    path = next((c for c in candidates if c.exists()), None)
-    if path is None:
-        found = sorted(p.name for p in (root / task).glob("*.pt")) if (root / task).is_dir() else []
-        raise FileNotFoundError(
-            f"no checkpoint for {task} under {root}; tried {[str(c) for c in candidates]}"
-            + (f"; the directory holds {found}" if found else "")
-        )
+    path = find_checkpoint(root, stem, task, args)
     blob = torch.load(path, map_location="cpu", weights_only=False)
     state = blob.get("state_dict", blob) if isinstance(blob, dict) else blob
     if not isinstance(state, dict):
         raise ValueError(f"{path} holds no state_dict")
 
     deltas: dict[str, torch.Tensor] = {}
+    missing = [name for name, _ in matrices if name not in state]
+    if missing:
+        sample = sorted(state)[:5]
+        raise KeyError(
+            f"{path} has no tensor '{missing[0]}' ({len(missing)} of {len(matrices)} missing); "
+            f"checkpoint and model disagree. The file's first keys are {sample}"
+        )
     for name, _ in matrices:
-        if name not in state:
-            raise KeyError(f"{path} has no tensor '{name}'; checkpoint and model disagree")
         deltas[name] = state[name].float() - base_sd[name].float()
     return deltas
 
@@ -393,7 +427,7 @@ def main() -> None:
     for task in tasks:
         results["tasks"][task] = {}
         for arm, (root, stem) in arms.items():
-            deltas = load_task_vector(root, stem, task, base_sd, matrices)
+            deltas = load_task_vector(root, stem, task, base_sd, matrices, args)
             scored = score_arm(deltas, U_g, V_g, matrices)
             results["tasks"][task][arm] = scored
             print(f"{task:<12} {arm:<14} {scored['rho_both']:>10.4f} {scored['rho_left']:>10.4f} "
