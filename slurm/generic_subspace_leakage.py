@@ -87,16 +87,16 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def build_model(
-    args: argparse.Namespace, *, template_task: str, classnames: list[str], device: torch.device
+def build_backbone(
+    args: argparse.Namespace, *, device: torch.device
 ) -> tuple[ImageEncoder, OpenClipBuildConfig]:
-    """The same wrapper ``train_vision`` hands to the strategy, with its zero-shot head built.
+    """The visual tower, with no zero-shot head.
 
-    Two things matter here. ``OpenClipClassifier.forward`` is decorated ``@torch.no_grad()``, so
-    gradients cannot flow through it and ``accumulate_grams`` would see none; ``ImageEncoder`` is the
-    grad-enabled wrapper the training path actually uses. And both refuse to run until
-    ``build_zeroshot_text_features`` has populated the head, because the reference objective
-    ``r^T f(x)`` probes the model's output and there is no output without one.
+    ``OpenClipClassifier.forward`` is decorated ``@torch.no_grad()``, so gradients cannot flow
+    through it and ``accumulate_grams`` would see none; ``ImageEncoder`` is the grad-enabled wrapper
+    the training path uses. No head is built here: it costs 80k text-tower passes and is needed only
+    for the reference Jacobian, which is cached. ``prompt_templates`` is irrelevant to the visual
+    weights, so anything resolvable does for the backbone.
     """
 
     cfg = OpenClipBuildConfig(
@@ -105,11 +105,34 @@ def build_model(
         pretrained=args.clip_pretrained,
         device=str(args.device),
         dtype="fp32",
+        prompt_templates=get_templates("ImageNet1K"),
+    )
+    return build_image_encoder(build_cfg=cfg, device=device), cfg
+
+
+def build_head(
+    model: ImageEncoder, args: argparse.Namespace, tasks: list[str], *, cache_dir: str
+) -> None:
+    """Populate the zero-shot head the reference objective probes through.
+
+    ``r^T f(x)`` needs an output, and there is none without a head. Cached on disk under
+    ``cache_dir``: 1000 ImageNet classnames over 80 templates is 80k text encodings, which is minutes
+    on a GPU and the better part of an hour on CPU -- and it is the same tensor every run.
+    """
+
+    classnames, template_task = head_classnames(args, tasks)
+    print(f"reference head: {args.head} ({len(classnames)} classes, templates of {template_task})")
+    cfg = OpenClipBuildConfig(
+        loader="openclip",
+        model_name=args.clip_model,
+        pretrained=args.clip_pretrained,
+        device=str(args.device),
+        dtype="fp32",
         prompt_templates=get_templates(template_task),
     )
-    model = build_image_encoder(build_cfg=cfg, device=device)
-    model.clip_model.build_zeroshot_text_features(list(classnames), cfg)
-    return model, cfg
+    model.clip_model.build_zeroshot_text_features(
+        list(classnames), cfg, cache_dir=cache_dir, cache_tag=f"zs_text_{args.head}"
+    )
 
 
 def find_checkpoint(root: Path, stem: str, task: str, args: argparse.Namespace) -> Path:
@@ -183,9 +206,16 @@ def gram_cache_path(args: argparse.Namespace) -> Path:
     return Path(args.gram_cache) / stem
 
 
+def bases_cache_path(args: argparse.Namespace) -> Path:
+    return gram_cache_path(args).with_name(
+        gram_cache_path(args).stem + f"_bases_k{args.k}.pt"
+    )
+
+
 def reference_grams(
     args: argparse.Namespace,
     *,
+    tasks: list[str],
     model: ImageEncoder,
     build_cfg: OpenClipBuildConfig,
     matrices: list[tuple[str, nn.Parameter]],
@@ -209,6 +239,8 @@ def reference_grams(
             {k: v.to(device) for k, v in blob["inputs"].items()},
             {k: v.to(device) for k, v in blob["outputs"].items()},
         )
+
+    build_head(model, args, tasks, cache_dir=args.gram_cache)
 
     for _, param in model.named_parameters():
         param.requires_grad_(False)
@@ -392,22 +424,27 @@ def main() -> None:
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     device = torch.device(args.device)
 
-    classnames, template_task = head_classnames(args, tasks)
-    print(f"reference head: {args.head} ({len(classnames)} classes, templates of {template_task})")
-    model, build_cfg = build_model(
-        args, template_task=template_task, classnames=classnames, device=device
-    )
+    model, build_cfg = build_backbone(args, device=device)
     matrices = visual_matrices(model)
     print(f"{len(matrices)} eligible matrices, k={args.k}")
 
     base_sd = {name: param.detach().cpu().clone() for name, param in model.named_parameters()}
 
-    inputs, outputs = reference_grams(
-        args, model=model, build_cfg=build_cfg, matrices=matrices, device=device
-    )
-    print("solving the generic bases (plain eigenproblem on the reference Grams)")
-    V_g = generic_bases(inputs, matrices, args.k, side="input")
-    U_g = generic_bases(outputs, matrices, args.k, side="output")
+    bases_path = bases_cache_path(args)
+    if bases_path.exists() and not args.rebuild_grams:
+        blob = torch.load(bases_path, map_location="cpu", weights_only=False)
+        U_g, V_g = blob["output"], blob["input"]
+        print(f"generic bases loaded from {bases_path}")
+    else:
+        inputs, outputs = reference_grams(
+            args, tasks=tasks, model=model, build_cfg=build_cfg, matrices=matrices, device=device
+        )
+        print("solving the generic bases (plain eigenproblem on the reference Grams)")
+        V_g = generic_bases(inputs, matrices, args.k, side="input")
+        U_g = generic_bases(outputs, matrices, args.k, side="output")
+        bases_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"input": V_g, "output": U_g, "k": args.k}, bases_path)
+        print(f"generic bases saved to {bases_path}")
 
     floor = chance_floor(U_g, V_g, matrices)
     results: dict[str, Any] = {
