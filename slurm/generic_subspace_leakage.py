@@ -49,9 +49,11 @@ import torch
 import torch.nn as nn
 
 from merge_and_rebase.data.templates import get_templates
+from merge_and_rebase.data.vision_loaders import _imagenet1k_classnames
 from merge_and_rebase.finetune import subspace_bases as sb
+from merge_and_rebase.finetune._vision_runtime import ImageEncoder, build_image_encoder
 from merge_and_rebase.finetune.strategies.subspace import _reference_loader
-from merge_and_rebase.models import OpenClipBuildConfig, OpenClipClassifier
+from merge_and_rebase.models import OpenClipBuildConfig
 from merge_and_rebase.models.parameter_subsets import _visual_local_name
 
 VISION8 = ["Cars", "DTD", "EuroSAT", "GTSRB", "MNIST", "RESISC45", "SUN397", "SVHN"]
@@ -77,22 +79,58 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gram-cache", default="src/checkpoints/generic_grams",
                    help="where the reference Grams are cached; the expensive half of this script")
     p.add_argument("--rebuild-grams", action="store_true")
+    p.add_argument("--head", choices=["imagenet", "task"], default="imagenet",
+                   help="output space the reference Jacobian is probed through (see head_classnames)")
     p.add_argument("--random-control", action="store_true", default=True,
                    help="also score a Gaussian task vector, to show the chance floor empirically")
     p.add_argument("--out", default="artifacts/generic_leakage.json")
     return p.parse_args()
 
 
-def build_model(args: argparse.Namespace, task: str) -> tuple[OpenClipClassifier, OpenClipBuildConfig]:
+def build_model(
+    args: argparse.Namespace, *, template_task: str, classnames: list[str], device: torch.device
+) -> tuple[ImageEncoder, OpenClipBuildConfig]:
+    """The same wrapper ``train_vision`` hands to the strategy, with its zero-shot head built.
+
+    Two things matter here. ``OpenClipClassifier.forward`` is decorated ``@torch.no_grad()``, so
+    gradients cannot flow through it and ``accumulate_grams`` would see none; ``ImageEncoder`` is the
+    grad-enabled wrapper the training path actually uses. And both refuse to run until
+    ``build_zeroshot_text_features`` has populated the head, because the reference objective
+    ``r^T f(x)`` probes the model's output and there is no output without one.
+    """
+
     cfg = OpenClipBuildConfig(
         loader="openclip",
         model_name=args.clip_model,
         pretrained=args.clip_pretrained,
         device=str(args.device),
         dtype="fp32",
-        prompt_templates=get_templates(task),
+        prompt_templates=get_templates(template_task),
     )
-    return OpenClipClassifier.build(cfg), cfg
+    model = build_image_encoder(build_cfg=cfg, device=device)
+    model.clip_model.build_zeroshot_text_features(list(classnames), cfg)
+    return model, cfg
+
+
+def head_classnames(args: argparse.Namespace, tasks: list[str]) -> tuple[list[str], str]:
+    """Which output space the reference Jacobian is probed through.
+
+    ``imagenet`` (the default) keeps one generic subspace for every task, which is what a *general*
+    reference subspace should mean. ``task`` reproduces the training run instead, where the
+    reference Grams were taken through each task's own head and ``U_g`` is therefore task-dependent;
+    use it when you want the bases the run was actually built against.
+    """
+
+    if args.head == "imagenet":
+        return list(_imagenet1k_classnames()), "ImageNet1K"
+    path = Path(args.baseline_root) / tasks[0] / args.baseline_stem
+    if not path.exists():
+        raise FileNotFoundError(f"--head task needs {path} to read its classnames from")
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    names = blob.get("classnames") if isinstance(blob, dict) else None
+    if not names:
+        raise ValueError(f"{path} carries no classnames")
+    return list(names), tasks[0]
 
 
 def visual_matrices(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
@@ -104,9 +142,12 @@ def visual_matrices(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
 
 
 def gram_cache_path(args: argparse.Namespace) -> Path:
+    # Every knob that changes the Grams is in the name, so two settings can never share a file.
+    # `head` belongs here: the reference objective probes the model's output, so a different head
+    # is a different Jacobian and therefore a different U_g.
     stem = (
         f"grams_{args.clip_model}_{args.clip_pretrained}_{args.reference}"
-        f"_b{args.reference_batches}_bs{args.batch_size}_s{args.seed}.pt"
+        f"_{args.head}_b{args.reference_batches}_bs{args.batch_size}_s{args.seed}.pt"
     ).replace("/", "-")
     return Path(args.gram_cache) / stem
 
@@ -114,7 +155,7 @@ def gram_cache_path(args: argparse.Namespace) -> Path:
 def reference_grams(
     args: argparse.Namespace,
     *,
-    model: OpenClipClassifier,
+    model: ImageEncoder,
     build_cfg: OpenClipBuildConfig,
     matrices: list[tuple[str, nn.Parameter]],
     device: torch.device,
@@ -317,11 +358,11 @@ def main() -> None:
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     device = torch.device(args.device)
 
-    # The reference statistics are a property of the pretrained model, not of any task, so the
-    # templates of the first task are an arbitrary but harmless choice: `kind="reference"` never
-    # touches the text tower.
-    model, build_cfg = build_model(args, tasks[0])
-    model.to(device)
+    classnames, template_task = head_classnames(args, tasks)
+    print(f"reference head: {args.head} ({len(classnames)} classes, templates of {template_task})")
+    model, build_cfg = build_model(
+        args, template_task=template_task, classnames=classnames, device=device
+    )
     matrices = visual_matrices(model)
     print(f"{len(matrices)} eligible matrices, k={args.k}")
 
