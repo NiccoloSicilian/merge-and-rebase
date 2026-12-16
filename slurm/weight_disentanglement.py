@@ -22,7 +22,7 @@ Example::
 
     python slurm/weight_disentanglement.py \\
       --ckpt-root src/checkpoints/subspace_vitb32_8vision_k128_ref300 --stem subspace_last_ep.pt \\
-      --pairs EuroSAT-SVHN,DTD-SUN397 --grid -3,3,0.25 --limit 2000 \\
+      --pairs EuroSAT-SVHN,DTD-SUN397 --grid=-3,3,0.25 --limit 2000 \\
       --out artifacts/wd_subspace.json
 """
 
@@ -52,7 +52,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pairs", default="EuroSAT-SVHN,DTD-SUN397",
                    help="comma-separated TaskA-TaskB pairs; 'all' for every pair of --tasks")
     p.add_argument("--tasks", default=",".join(VISION8), help="task pool for --pairs all")
-    p.add_argument("--grid", default="-3,3,0.25", help="min,max,step for both alpha axes")
+    p.add_argument("--grid", default="-3,3,0.25",
+                   help="min,max,step for both alpha axes. Pass it as --grid=-3,3,0.25: "
+                        "a leading minus makes argparse read the value as a flag otherwise.")
     p.add_argument("--limit", type=int, default=2000, help="test images per task; 0 = all")
     p.add_argument("--clip-model", default="ViT-B-32")
     p.add_argument("--clip-pretrained", default="openai")
