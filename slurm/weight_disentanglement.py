@@ -74,6 +74,12 @@ def parse_args() -> argparse.Namespace:
                         "still runs in fp32")
     p.add_argument("--image-store", default="auto", choices=["auto", "cuda", "cpu"],
                    help="where the resident images live; auto tries the device and falls back")
+    # TF32 keeps fp32 range with a 10-bit mantissa on the matmul inputs, which
+    # is 2-4x on Ampere and later. The metric counts argmax flips, and a logit
+    # gap narrow enough to be decided by mantissa bits 11-23 is already noise;
+    # set "highest" if a run has to be bit-reproducible against an older one.
+    p.add_argument("--matmul-precision", default="high", choices=["highest", "high", "medium"],
+                   help="torch float32 matmul precision; 'high' enables TF32")
     p.add_argument("--out", default="artifacts/weight_disentanglement.json")
     return p.parse_args()
 
@@ -211,6 +217,9 @@ def main() -> None:
     args = parse_args()
     device = torch.device(args.device)
     root = Path(args.ckpt_root)
+    torch.set_float32_matmul_precision(args.matmul_precision)
+    torch.backends.cudnn.benchmark = True
+    print(f"matmul precision: {args.matmul_precision}")
 
     pool = [t.strip() for t in args.tasks.split(",") if t.strip()]
     if args.pairs.strip().lower() == "all":
