@@ -1,0 +1,165 @@
+# Ablation: the same method with no task statistics, A_j = I.
+#
+# The deterministic limit of `reference_only`. With the identity as the
+# numerator the generalised eigenproblem becomes C_g v = (1/lambda) v, so the
+# bases are the BOTTOM-k eigenvectors of the reference Gram: the directions the
+# generic model uses least, chosen without reading the task at all. Where
+# `no_reference` keeps the numerator and drops the denominator, this does the
+# reverse; the two together split the criterion in half.
+#
+# Expect the lowest generic leakage of any arm and the worst merging. That
+# dissociation is the point: avoiding the generic subspace is not by itself
+# what buys retention, and the task numerator is what converts avoidance into
+# merge performance.
+#
+# Weaker than `reference_only` by construction. A_g is shared, so every expert
+# receives the identical basis and the deltas collide in one subspace; a drop
+# in merged accuracy here confounds "no task information" with "no basis
+# diversity". `reference_only` randomises per task to separate exactly those.
+#
+# `delta` matters here and nowhere else. Under `no_reference` it multiplies the
+# identity and cancels; here it floors the spectrum at delta * tr(A_g)/n and is
+# what keeps C_g^-1 conditioned. Too small selects estimation noise from the
+# Gram's tail, too large makes every direction equivalent. If the experts fail
+# to fit at all, try 1e-1 before concluding anything about the criterion.
+#
+#   python -m merge_and_rebase.finetune.train_vision \
+#     --vision-config src/merge_and_rebase/finetune/configs/SUBSPACE/vision-subspace-notask-vitb32-vision8.yaml \
+#     --datasets <task>
+#
+# Everything below matches the main arm (k=128, 300 reference batches,
+# lr 5e-5) so the two differ in the criterion and nothing else.
+common:
+  seed: 42
+  deterministic: false
+  device: cuda
+  dtype: fp32
+
+  backbone:
+    name: openclip
+    clip_model: ViT-B-32
+    clip_pretrained: openai     # quick_gelu is applied automatically for this tag
+
+  data:
+    batch_size: 128
+    num_workers: 6
+    val_fraction: 0.1
+    pin_memory: true
+    train_preprocess: train
+
+  train:
+    epochs: null
+    optimizer:
+      name: adamw
+    # A larger rate than full fine-tuning on purpose, and it moves with k.
+    # AdamW displaces each coordinate by about the learning rate regardless of
+    # gradient scale, so ||Delta|| grows like lr * sqrt(#parameters); with
+    # 49 * k^2 cores that is lr * k up to a constant, and holding the delta
+    # scale fixed across the sweep means
+    #
+    #     lr = 1e-4 * 64 / k
+    #
+    # which gives 2e-4 at k=32, 1e-4 at k=64, 5e-5 here, 2.5e-5 at k=256.
+    # Changing k without changing this compares two step sizes as much as two
+    # hypothesis spaces.
+    lr: 5.0e-5
+    # Zero on purpose: decaying the cores pulls the delta towards zero, which is
+    # a different regulariser from decaying weights towards zero.
+    weight_decay: 0.0
+    accumulate_grad_batches: 1
+    lr_scheduler:
+      name: cosine
+    grad_clip_norm: 1.0
+    early_stopping: false
+    early_stopping_patience: 5
+
+  strategy:
+    name: subspace
+    forward_mode: standard
+    params:
+      # Same subset DELTA and TAK regularise, so the three differ in one thing.
+      trainable_params: regularized_only
+      subspace:
+        # The knee of the sweep. Below 128 retention is unchanged and only
+        # expertise is lost; at 256 and above the experts stop improving and
+        # retention starts to fall.
+        k: 128
+        delta: 0.01
+        batches: 30
+        # 300 * 128 = 38,400 ImageNet-1k images, ten times the task side.
+        # This is the side whose SMALL eigenvalues the criterion reads, so it
+        # is where samples could buy something -- and measurably they do not:
+        # 3,840 images give 84.44 merged against 83.78 here, inside the noise.
+        # Kept at the larger value because it is the one the reported numbers
+        # were run at, not because it helps.
+        #
+        # NOTE: `reference_batches` is not part of the basis cache key, so a
+        # cached basis built at another value is reused silently. Set
+        # `rebuild: true` when changing it, or point `cache_dir` elsewhere.
+        reference_batches: 300
+        # Must NOT be one of the tasks being merged.
+        reference_datasets:
+          - ImageNet1KWds
+        one_sided: false
+        no_reference: false
+        no_task: true
+        include_non_matrices: false
+
+  output:
+    # The directory the reported checkpoints live in. Keeping it means a
+    # rerun lands beside them and hits the cached bases instead of paying the
+    # gradient-statistics stage again.
+    out_dir: src/checkpoints/subspace_notask_vitb32_8vision_k128_ref300
+    save_format: full
+    save_last_epoch: true
+
+  logging:
+    use_wandb: false
+    project: null
+    entity: null
+    tags:
+      - subspace
+      - vision8
+      - vitb32
+      - imagenet1k-ref
+      - no-task-ablation
+    mode: online
+    local_log_dir: .log
+    log_every_n_steps: 50
+    run_name: null
+
+datasets_order:
+  - Cars
+  - DTD
+  - EuroSAT
+  - GTSRB
+  - MNIST
+  - RESISC45
+  - SUN397
+  - SVHN
+
+datasets:
+  Cars:
+    train:
+      epochs: 35
+  DTD:
+    train:
+      epochs: 76
+  EuroSAT:
+    train:
+      epochs: 12
+  GTSRB:
+    train:
+      epochs: 11
+  MNIST:
+    train:
+      epochs: 5
+  RESISC45:
+    train:
+      epochs: 15
+  SUN397:
+    train:
+      epochs: 14
+  SVHN:
+    train:
+      epochs: 4
