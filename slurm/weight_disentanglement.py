@@ -49,7 +49,9 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ckpt-root", required=True, help="checkpoint dir of the arm to measure")
     p.add_argument("--stem", default="full_last_ep.pt")
-    p.add_argument("--pairs", default="EuroSAT-SVHN,DTD-SUN397",
+    # The three pairs Ortiz-Jimenez et al. report, so the default reproduces
+    # their Figure 3 rather than a subset of it.
+    p.add_argument("--pairs", default="EuroSAT-SVHN,DTD-SUN397,Cars-RESISC45",
                    help="comma-separated TaskA-TaskB pairs; 'all' for every pair of --tasks")
     p.add_argument("--tasks", default=",".join(VISION8), help="task pool for --pairs all")
     p.add_argument("--grid", default="-3,3,0.25",
