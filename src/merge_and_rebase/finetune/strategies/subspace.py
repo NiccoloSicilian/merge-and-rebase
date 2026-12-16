@@ -71,6 +71,18 @@ _DEFAULTS: dict[str, Any] = {
     # `no_reference`, which keeps the task and drops the reference, it splits
     # the criterion into its numerator and its denominator.
     "reference_only": False,
+    # Ablation: the deterministic limit of `reference_only`. A_j = I turns the
+    # generalised problem into C_g v = (1/lambda) v, so the kept directions are
+    # the BOTTOM-k eigenvectors of the reference Gram: the ones the generic
+    # model uses least, chosen without reading the task at all.
+    #
+    # Weaker than `reference_only` as an experiment, and deliberately so. A_g is
+    # shared, so every expert receives the identical basis and their deltas
+    # collide in one subspace; a drop in merged accuracy then confounds "no task
+    # information" with "no basis diversity". `reference_only` randomises per
+    # task to separate exactly those. Keep it for the lower bound it gives on
+    # rho, not as a claim about the criterion.
+    "no_task": False,
     # C = diag(c) instead of a free k x k core: the delta becomes
     # sum_i c_i u_i v_i^T, k parameters per matrix instead of k^2. Only
     # meaningful two-sided, since it pairs the i-th output direction with the
@@ -269,6 +281,7 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
     settings["include_non_matrices"] = bool(settings["include_non_matrices"])
     settings["random_bases"] = bool(settings["random_bases"])
     settings["reference_only"] = bool(settings["reference_only"])
+    settings["no_task"] = bool(settings["no_task"])
     settings["diagonal_core"] = bool(settings["diagonal_core"])
     settings["rebuild"] = bool(settings["rebuild"])
     settings["save_spectrum"] = bool(settings["save_spectrum"])
@@ -278,6 +291,16 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
             "the reference and drops the task. Combining it with random_bases "
             "(which drops both) or no_reference (which drops the reference) "
             "would name one arm and run another"
+        )
+    if settings["no_task"] and (
+        settings["reference_only"] or settings["random_bases"] or settings["no_reference"]
+    ):
+        raise ValueError(
+            "no_task sets A_j = I, which already drops the task. Combining it "
+            "with reference_only (the randomised form of the same ablation), "
+            "random_bases (which drops both statistics) or no_reference (which "
+            "would leave I v = lambda (1+delta) v, an arbitrary basis) would "
+            "name one arm and run another"
         )
     if settings["random_bases"] and settings["no_reference"]:
         raise ValueError(
@@ -439,6 +462,7 @@ def _bases(
         delta=settings["delta"],
         one_sided=settings["one_sided"],
         no_reference=settings["no_reference"],
+        no_task=settings["no_task"],
         batches=settings["batches"],
         reference_datasets=settings["reference_datasets"],
         seed=seed,
@@ -497,6 +521,18 @@ def _bases(
     task_outputs: dict[str, torch.Tensor] = {}
     if settings["reference_only"]:
         log("reference_only: the task statistics are not collected")
+    elif settings["no_task"]:
+        # A_j = I. `top_directions` whitens as R^-1 P R^-T, which with P = I is
+        # exactly C_g^-1, so its descending top-k are the bottom-k of C_g -- no
+        # separate code path, and delta stops being cosmetic: it floors the
+        # spectrum at delta * tr(A_g)/n and is what keeps C_g^-1 conditioned.
+        log("no_task: A_j = I, selecting the bottom-k directions of the reference Gram")
+        task_inputs = {
+            name: torch.eye(param.shape[1], device=device) for name, param in matrices
+        }
+        task_outputs = {
+            name: torch.eye(param.shape[0], device=device) for name, param in matrices
+        }
     else:
         log(f"task gradients: {settings['batches']} batches")
         task_inputs, task_outputs, seen = sb.accumulate_grams(
@@ -508,7 +544,7 @@ def _bases(
             device=device,
             log=log,
         )
-    dead = [] if settings["reference_only"] else [
+    dead = [] if (settings["reference_only"] or settings["no_task"]) else [
         name for name, _ in matrices if float(torch.diagonal(task_inputs[name]).sum()) <= 0
     ]
     if dead:

@@ -465,6 +465,7 @@ def cache_key(
     one_sided: bool,
     no_reference: bool,
     batches: int,
+    no_task: bool = False,
     reference_datasets: Sequence[str],
     seed: int,
     gram_batch_size: int = 0,
@@ -487,6 +488,8 @@ def cache_key(
     }
     # Added only when set, so the keys of callers that do not use them -- the
     # vision path -- keep pointing at the bases already on disk.
+    if no_task:
+        knobs["no_task"] = True
     if gram_batch_size:
         knobs["gram_batch_size"] = gram_batch_size
     if head_warmup_steps:
@@ -502,6 +505,8 @@ def cache_key(
         parts.append("1s")
     if no_reference:
         parts.append("noref")
+    if no_task:
+        parts.append("notask")
     return "subspace_" + "_".join(parts) + f"_{digest}.pt"
 
 
