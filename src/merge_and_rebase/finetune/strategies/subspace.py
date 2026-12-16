@@ -519,6 +519,10 @@ def _bases(
 
     task_inputs: dict[str, torch.Tensor] = {}
     task_outputs: dict[str, torch.Tensor] = {}
+    # Zero for the arms that read no task data, and recorded as such in the
+    # report: `reference_only` returns before the report is built, `no_task`
+    # falls through to it.
+    seen = 0
     if settings["reference_only"]:
         log("reference_only: the task statistics are not collected")
     elif settings["no_task"]:
