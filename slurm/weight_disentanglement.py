@@ -66,6 +66,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--head-cache", default="src/checkpoints/zs_text_cache")
+    # fp32 by default: fp16 storage perturbs normalised pixels by about 1e-3,
+    # which is small but can flip a borderline argmax, and xi counts exactly
+    # those flips. Use fp16 only when the tensor does not otherwise fit.
+    p.add_argument("--image-dtype", default="fp32", choices=["fp16", "fp32"],
+                   help="storage dtype for the resident image tensor; fp16 halves it, the forward "
+                        "still runs in fp32")
+    p.add_argument("--image-store", default="auto", choices=["auto", "cuda", "cpu"],
+                   help="where the resident images live; auto tries the device and falls back")
     p.add_argument("--out", default="artifacts/weight_disentanglement.json")
     return p.parse_args()
 
@@ -143,12 +151,29 @@ def set_weights(
 
 
 @torch.no_grad()
-def predictions(model: ImageEncoder, loader, device: torch.device) -> torch.Tensor:
+def materialize(loader, device: torch.device, store_dtype: torch.dtype) -> torch.Tensor:
+    """Decode and preprocess the whole split once, into a single resident tensor.
+
+    This is the difference between a job that finishes and one that does not. The grid visits the
+    same images G^2 times, and a DataLoader re-decodes and re-resizes every JPEG on each pass: at a
+    25x25 grid that is 2.5M decodes per pair, which dwarfs the forward passes they feed. Held on the
+    device when it fits -- 2000 images at 224x224 is 1.2 GB in fp32, 0.6 GB in fp16 -- so each grid
+    point becomes pure matmul with no host involvement at all.
+    """
+
+    chunks = [batch[0].to(device=device, dtype=store_dtype, non_blocking=True) for batch in loader]
+    if not chunks:
+        raise ValueError("the loader yielded no batches")
+    return torch.cat(chunks)
+
+
+@torch.no_grad()
+def predictions(model: ImageEncoder, images: torch.Tensor, batch_size: int) -> torch.Tensor:
     model.eval()
     out = []
-    for batch in loader:
-        x = batch[0].to(device, non_blocking=True)
-        out.append(model(x).argmax(dim=-1).cpu())
+    for start in range(0, images.shape[0], batch_size):
+        batch = images[start:start + batch_size].float()
+        out.append(model(batch).argmax(dim=-1).cpu())
     return torch.cat(out)
 
 
@@ -217,17 +242,30 @@ def main() -> None:
         ]
         print(f"  task vectors: {[len(t) for t in taus]} non-zero tensors each")
 
-        loaders, heads = [], []
+        store_dtype = torch.float16 if args.image_dtype == "fp16" else torch.float32
+        images, heads = [], []
         for task in (task_a, task_b):
             cfg = build_cfg_for(args, task)
             loader, classnames = build_test_loader(args, task, model.clip_model.preprocess)
+            where = device if args.image_store in ("auto", "cuda") else torch.device("cpu")
+            try:
+                resident = materialize(loader, where, store_dtype)
+            except torch.cuda.OutOfMemoryError:
+                if args.image_store == "cuda":
+                    raise
+                torch.cuda.empty_cache()
+                print(f"  {task}: images do not fit on the device, keeping them on the host")
+                resident = materialize(loader, torch.device("cpu"), store_dtype)
+            size_gb = resident.numel() * resident.element_size() / 1e9
+            print(f"  {task}: {resident.shape[0]} images resident on {resident.device} "
+                  f"({size_gb:.2f} GB, {args.image_dtype})")
             # The head is the frozen text tower, so it does not move with alpha:
             # build it once per task and reuse it across the whole grid.
             model.clip_model.build_zeroshot_text_features(
                 list(classnames), cfg, cache_dir=args.head_cache, cache_tag=f"zs_{task}"
             )
             heads.append(model.clip_model._zs_text_features.detach().clone())
-            loaders.append(loader)
+            images.append(resident)
 
         # f(x; th0 + a_t tau_t) on task t's data: one coefficient each, so G passes not G^2.
         solo: list[dict[float, torch.Tensor]] = [{}, {}]
@@ -235,7 +273,7 @@ def main() -> None:
             for alpha in grid:
                 set_weights(targets, base_sd, [(float(alpha), taus[axis])])
                 model.clip_model._zs_text_features = heads[axis].to(device)
-                solo[axis][float(alpha)] = predictions(model, loaders[axis], device)
+                solo[axis][float(alpha)] = predictions(model, images[axis], args.batch_size)
             print(f"  single-task predictions cached for axis {axis}")
 
         xi = np.zeros((len(grid), len(grid)), dtype=np.float64)
@@ -245,12 +283,12 @@ def main() -> None:
                 total = 0.0
                 for axis, alpha in ((0, a1), (1, a2)):
                     model.clip_model._zs_text_features = heads[axis].to(device)
-                    merged = predictions(model, loaders[axis], device)
+                    merged = predictions(model, images[axis], args.batch_size)
                     total += float((merged != solo[axis][float(alpha)]).float().mean())
                 xi[i, j] = total
             print(f"  row {i + 1}/{len(grid)}  a1={a1:+.2f}  min xi={xi[i].min():.4f}")
 
-        del taus
+        del taus, images
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
