@@ -96,8 +96,10 @@ def find_checkpoint(root: Path, stem: str, task: str, args: argparse.Namespace) 
     )
 
 
-def task_vector(path: Path, base_sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """``tau = theta_ft - theta_0`` over the keys the checkpoint and the model share."""
+def task_vector(
+    path: Path, base_sd: dict[str, torch.Tensor], device: torch.device
+) -> dict[str, torch.Tensor]:
+    """``tau = theta_ft - theta_0`` over the keys the checkpoint and the model share, on ``device``."""
 
     blob = torch.load(path, map_location="cpu", weights_only=False)
     state = blob.get("state_dict", blob) if isinstance(blob, dict) else blob
@@ -106,28 +108,36 @@ def task_vector(path: Path, base_sd: dict[str, torch.Tensor]) -> dict[str, torch
     shared = [k for k in base_sd if k in state]
     if not shared:
         raise KeyError(f"{path} shares no tensor names with the model; first model keys {sorted(base_sd)[:4]}")
-    return {k: (state[k].float() - base_sd[k].float()) for k in shared}
+    out = {}
+    for k in shared:
+        delta = state[k].float().to(device) - base_sd[k].float()
+        if delta.any():
+            out[k] = delta
+    return out
 
 
 @torch.no_grad()
 def set_weights(
-    model: ImageEncoder,
+    targets: dict[str, torch.Tensor],
     base_sd: dict[str, torch.Tensor],
     deltas: list[tuple[float, dict[str, torch.Tensor]]],
-    device: torch.device,
 ) -> None:
-    """theta <- theta_0 + sum_i coeff_i * tau_i, in place."""
+    """theta <- theta_0 + sum_i coeff_i * tau_i, in place.
 
-    params = dict(model.named_parameters())
-    buffers = dict(model.named_buffers())
-    for name, base in base_sd.items():
-        value = base.clone()
+    Every tensor here already sits on the compute device, so this is device-local arithmetic with no
+    host transfer. That matters more than it looks: this runs once per grid point, and with the base
+    and the task vectors on the host it was a full CPU reconstruction of 88M parameters plus a
+    350 MB upload per point -- several times the cost of the forward passes it exists to set up.
+    """
+
+    for name, target in targets.items():
+        base = base_sd.get(name)
+        if base is None:
+            continue
+        target.copy_(base)
         for coeff, tau in deltas:
             if coeff != 0.0 and name in tau:
-                value += coeff * tau[name]
-        target = params.get(name, buffers.get(name))
-        if target is not None:
-            target.copy_(value.to(device=target.device, dtype=target.dtype))
+                target.add_(tau[name], alpha=coeff)
 
 
 @torch.no_grad()
@@ -191,13 +201,19 @@ def main() -> None:
     print(f"grid: {len(grid)} points per axis, {grid[0]} .. {grid[-1]} step {step}")
 
     model = build_image_encoder(build_cfg=build_cfg_for(args, pool[0]), device=device)
-    base_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    # On the device, not the host: see set_weights.
+    base_sd = {k: v.detach().clone().to(device) for k, v in model.state_dict().items()}
+    targets = {**dict(model.named_parameters()), **dict(model.named_buffers())}
 
     results: dict[str, Any] = {"config": vars(args), "grid": grid.tolist(), "pairs": {}}
 
     for task_a, task_b in pairs:
         print(f"\n=== {task_a} - {task_b} ===")
-        taus = [task_vector(find_checkpoint(root, args.stem, t, args), base_sd) for t in (task_a, task_b)]
+        taus = [
+            task_vector(find_checkpoint(root, args.stem, t, args), base_sd, device)
+            for t in (task_a, task_b)
+        ]
+        print(f"  task vectors: {[len(t) for t in taus]} non-zero tensors each")
 
         loaders, heads = [], []
         for task in (task_a, task_b):
@@ -215,7 +231,7 @@ def main() -> None:
         solo: list[dict[float, torch.Tensor]] = [{}, {}]
         for axis in (0, 1):
             for alpha in grid:
-                set_weights(model, base_sd, [(float(alpha), taus[axis])], device)
+                set_weights(targets, base_sd, [(float(alpha), taus[axis])])
                 model.clip_model._zs_text_features = heads[axis].to(device)
                 solo[axis][float(alpha)] = predictions(model, loaders[axis], device)
             print(f"  single-task predictions cached for axis {axis}")
@@ -223,7 +239,7 @@ def main() -> None:
         xi = np.zeros((len(grid), len(grid)), dtype=np.float64)
         for i, a1 in enumerate(grid):
             for j, a2 in enumerate(grid):
-                set_weights(model, base_sd, [(float(a1), taus[0]), (float(a2), taus[1])], device)
+                set_weights(targets, base_sd, [(float(a1), taus[0]), (float(a2), taus[1])])
                 total = 0.0
                 for axis, alpha in ((0, a1), (1, a2)):
                     model.clip_model._zs_text_features = heads[axis].to(device)
@@ -231,6 +247,10 @@ def main() -> None:
                     total += float((merged != solo[axis][float(alpha)]).float().mean())
                 xi[i, j] = total
             print(f"  row {i + 1}/{len(grid)}  a1={a1:+.2f}  min xi={xi[i].min():.4f}")
+
+        del taus
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
         best = np.unravel_index(int(np.argmin(xi)), xi.shape)
         in_box = (np.abs(grid) <= 1.0)
