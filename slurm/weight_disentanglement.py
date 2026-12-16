@@ -1,0 +1,252 @@
+"""Weight disentanglement error, Ortiz-Jimenez et al., arXiv:2305.12827, Eq. (6).
+
+A model is weight-disentangled when adding two task vectors leaves each one's behaviour on its own
+data unchanged. The paper measures the discrepancy directly, for a pair of tasks, over a grid of
+merging coefficients::
+
+    xi(a1, a2) = sum_t  E_{x ~ mu_t} [ dist( f(x; th0 + a_t tau_t),  f(x; th0 + a1 tau1 + a2 tau2) ) ]
+
+with ``dist(y1, y2) = 1(y1 != y2)``, the prediction error. Note what this does *not* involve:
+labels. The reference is the single-task model's own prediction, not the ground truth, so a pair
+that is wrong in the same way on both models contributes nothing. Lower is more disentangled.
+
+The grid is the point. Task arithmetic works because a CLIP model is disentangled in a small
+neighbourhood of th0 and stops being so beyond it, which is why the optimal alpha is usually below
+one. Reporting xi at a single alpha throws away the shape that makes the claim.
+
+Cost is kept to 2G + 2G^2 evaluation passes rather than 4G^2: the single-task predictions depend on
+one coefficient each, so they are computed once per axis value and cached. Use --limit to subsample
+the test sets; the metric is a mean over examples and converges quickly.
+
+Example::
+
+    python slurm/weight_disentanglement.py \\
+      --ckpt-root src/checkpoints/subspace_vitb32_8vision_k128_ref300 --stem subspace_last_ep.pt \\
+      --pairs EuroSAT-SVHN,DTD-SUN397 --grid -3,3,0.25 --limit 2000 \\
+      --out artifacts/wd_subspace.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from merge_and_rebase.data.templates import get_templates
+from merge_and_rebase.data.vision_loaders import build_vision_loaders, load_hf_splits
+from merge_and_rebase.eval.datasets.vision8_14_20 import _vision_spec
+from merge_and_rebase.finetune._vision_runtime import ImageEncoder, build_image_encoder
+from merge_and_rebase.models import OpenClipBuildConfig
+
+VISION8 = ["Cars", "DTD", "EuroSAT", "GTSRB", "MNIST", "RESISC45", "SUN397", "SVHN"]
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--ckpt-root", required=True, help="checkpoint dir of the arm to measure")
+    p.add_argument("--stem", default="full_last_ep.pt")
+    p.add_argument("--pairs", default="EuroSAT-SVHN,DTD-SUN397",
+                   help="comma-separated TaskA-TaskB pairs; 'all' for every pair of --tasks")
+    p.add_argument("--tasks", default=",".join(VISION8), help="task pool for --pairs all")
+    p.add_argument("--grid", default="-3,3,0.25", help="min,max,step for both alpha axes")
+    p.add_argument("--limit", type=int, default=2000, help="test images per task; 0 = all")
+    p.add_argument("--clip-model", default="ViT-B-32")
+    p.add_argument("--clip-pretrained", default="openai")
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--num-workers", type=int, default=6)
+    p.add_argument("--val-fraction", type=float, default=0.1)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--head-cache", default="src/checkpoints/zs_text_cache")
+    p.add_argument("--out", default="artifacts/weight_disentanglement.json")
+    return p.parse_args()
+
+
+def build_cfg_for(args: argparse.Namespace, task: str) -> OpenClipBuildConfig:
+    return OpenClipBuildConfig(
+        loader="openclip",
+        model_name=args.clip_model,
+        pretrained=args.clip_pretrained,
+        device=str(args.device),
+        dtype="fp32",
+        prompt_templates=get_templates(task),
+    )
+
+
+def find_checkpoint(root: Path, stem: str, task: str, args: argparse.Namespace) -> Path:
+    """``train_vision`` writes <out_dir>/<model>/<pretrained>/<task>/<stem>."""
+
+    wanted = stem if stem.endswith(".pt") else f"{stem}.pt"
+    canonical = root / args.clip_model / args.clip_pretrained / task / wanted
+    if canonical.exists():
+        return canonical
+    matches = sorted(c for c in root.rglob(wanted) if task in c.parts)
+    if len(matches) == 1:
+        return matches[0]
+    available = sorted(str(c.relative_to(root)) for c in root.rglob("*.pt"))
+    raise FileNotFoundError(
+        f"no checkpoint for {task} under {root}; tried {canonical}. "
+        f"The root holds {len(available)} .pt files" + (f", e.g. {available[:6]}" if available else "")
+    )
+
+
+def task_vector(path: Path, base_sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """``tau = theta_ft - theta_0`` over the keys the checkpoint and the model share."""
+
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    state = blob.get("state_dict", blob) if isinstance(blob, dict) else blob
+    if not isinstance(state, dict):
+        raise ValueError(f"{path} holds no state_dict")
+    shared = [k for k in base_sd if k in state]
+    if not shared:
+        raise KeyError(f"{path} shares no tensor names with the model; first model keys {sorted(base_sd)[:4]}")
+    return {k: (state[k].float() - base_sd[k].float()) for k in shared}
+
+
+@torch.no_grad()
+def set_weights(
+    model: ImageEncoder,
+    base_sd: dict[str, torch.Tensor],
+    deltas: list[tuple[float, dict[str, torch.Tensor]]],
+    device: torch.device,
+) -> None:
+    """theta <- theta_0 + sum_i coeff_i * tau_i, in place."""
+
+    params = dict(model.named_parameters())
+    buffers = dict(model.named_buffers())
+    for name, base in base_sd.items():
+        value = base.clone()
+        for coeff, tau in deltas:
+            if coeff != 0.0 and name in tau:
+                value += coeff * tau[name]
+        target = params.get(name, buffers.get(name))
+        if target is not None:
+            target.copy_(value.to(device=target.device, dtype=target.dtype))
+
+
+@torch.no_grad()
+def predictions(model: ImageEncoder, loader, device: torch.device) -> torch.Tensor:
+    model.eval()
+    out = []
+    for batch in loader:
+        x = batch[0].to(device, non_blocking=True)
+        out.append(model(x).argmax(dim=-1).cpu())
+    return torch.cat(out)
+
+
+def build_test_loader(args: argparse.Namespace, task: str, preprocess) -> Any:
+    hf_path, hf_config, split_map = _vision_spec(task)
+    splits = load_hf_splits(hf_path, config=hf_config, requested_splits=list(set(split_map.values())))
+    loaders = build_vision_loaders(
+        splits,
+        hf_path,
+        preprocess=preprocess,
+        ft_epochs=1,
+        split_map=split_map,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        val_fraction=args.val_fraction,
+        seed=args.seed,
+        shuffle_train=False,
+    )
+    if args.limit and args.limit > 0:
+        # A fixed random subset, not a prefix: several mirrors store their test
+        # split in class order, where a prefix would cover a handful of classes.
+        dataset = loaders.test.dataset
+        generator = torch.Generator().manual_seed(args.seed)
+        count = min(args.limit, len(dataset))
+        index = torch.randperm(len(dataset), generator=generator)[:count].tolist()
+        subset = torch.utils.data.Subset(dataset, index)
+        loader = torch.utils.data.DataLoader(
+            subset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers
+        )
+        return loader, loaders.classnames
+    return loaders.test, loaders.classnames
+
+
+def main() -> None:
+    args = parse_args()
+    device = torch.device(args.device)
+    root = Path(args.ckpt_root)
+
+    pool = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    if args.pairs.strip().lower() == "all":
+        pairs = [(a, b) for i, a in enumerate(pool) for b in pool[i + 1:]]
+    else:
+        pairs = []
+        for item in args.pairs.split(","):
+            a, _, b = item.strip().partition("-")
+            if not a or not b:
+                raise ValueError(f"bad pair '{item}'; expected TaskA-TaskB")
+            pairs.append((a, b))
+
+    lo, hi, step = (float(v) for v in args.grid.split(","))
+    grid = np.round(np.arange(lo, hi + step / 2, step), 6)
+    print(f"grid: {len(grid)} points per axis, {grid[0]} .. {grid[-1]} step {step}")
+
+    model = build_image_encoder(build_cfg=build_cfg_for(args, pool[0]), device=device)
+    base_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    results: dict[str, Any] = {"config": vars(args), "grid": grid.tolist(), "pairs": {}}
+
+    for task_a, task_b in pairs:
+        print(f"\n=== {task_a} - {task_b} ===")
+        taus = [task_vector(find_checkpoint(root, args.stem, t, args), base_sd) for t in (task_a, task_b)]
+
+        loaders, heads = [], []
+        for task in (task_a, task_b):
+            cfg = build_cfg_for(args, task)
+            loader, classnames = build_test_loader(args, task, model.clip_model.preprocess)
+            # The head is the frozen text tower, so it does not move with alpha:
+            # build it once per task and reuse it across the whole grid.
+            model.clip_model.build_zeroshot_text_features(
+                list(classnames), cfg, cache_dir=args.head_cache, cache_tag=f"zs_{task}"
+            )
+            heads.append(model.clip_model._zs_text_features.detach().clone())
+            loaders.append(loader)
+
+        # f(x; th0 + a_t tau_t) on task t's data: one coefficient each, so G passes not G^2.
+        solo: list[dict[float, torch.Tensor]] = [{}, {}]
+        for axis in (0, 1):
+            for alpha in grid:
+                set_weights(model, base_sd, [(float(alpha), taus[axis])], device)
+                model.clip_model._zs_text_features = heads[axis].to(device)
+                solo[axis][float(alpha)] = predictions(model, loaders[axis], device)
+            print(f"  single-task predictions cached for axis {axis}")
+
+        xi = np.zeros((len(grid), len(grid)), dtype=np.float64)
+        for i, a1 in enumerate(grid):
+            for j, a2 in enumerate(grid):
+                set_weights(model, base_sd, [(float(a1), taus[0]), (float(a2), taus[1])], device)
+                total = 0.0
+                for axis, alpha in ((0, a1), (1, a2)):
+                    model.clip_model._zs_text_features = heads[axis].to(device)
+                    merged = predictions(model, loaders[axis], device)
+                    total += float((merged != solo[axis][float(alpha)]).float().mean())
+                xi[i, j] = total
+            print(f"  row {i + 1}/{len(grid)}  a1={a1:+.2f}  min xi={xi[i].min():.4f}")
+
+        best = np.unravel_index(int(np.argmin(xi)), xi.shape)
+        in_box = (np.abs(grid) <= 1.0)
+        results["pairs"][f"{task_a}-{task_b}"] = {
+            "xi": xi.tolist(),
+            "mean": float(xi.mean()),
+            "mean_in_unit_box": float(xi[np.ix_(in_box, in_box)].mean()),
+            "min": float(xi.min()),
+            "argmin": [float(grid[best[0]]), float(grid[best[1]])],
+        }
+        print(f"  mean xi {xi.mean():.4f} | mean over [-1,1]^2 {xi[np.ix_(in_box, in_box)].mean():.4f} "
+              f"| min {xi.min():.4f} at ({grid[best[0]]:+.2f}, {grid[best[1]]:+.2f})")
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(results, indent=2))
+    print(f"\nwrote {out}")
+
+
+if __name__ == "__main__":
+    main()
