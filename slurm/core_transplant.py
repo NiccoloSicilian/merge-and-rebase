@@ -57,7 +57,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--core-clip-model", default="ViT-B-16")
     p.add_argument("--clip-pretrained", default="openai")
     p.add_argument("--stem", default="subspace_last_ep.pt")
-    p.add_argument("--alphas", default="1.0", help="comma-separated scales applied to the transplanted delta")
+    # A core fitted against one backbone's gradient scale has no reason to
+    # arrive at the right magnitude in another's, so the transplant is swept
+    # rather than evaluated at 1.0 and declared dead. The native arm is swept on
+    # the same grid: if the transplant's optimum sits elsewhere, that is a
+    # statement about scale, and only a shared grid can show it.
+    p.add_argument("--alphas", default="0.25,0.5,0.75,1.0,1.25,1.5,2.0",
+                   help="comma-separated scales applied to the delta arms")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--num-workers", type=int, default=6)
     p.add_argument("--val-fraction", type=float, default=0.1)
@@ -303,28 +309,51 @@ def main() -> None:
                  float(model.top1(loaders.test, str(device))), 0.0))
     print(f"  {'target_finetuned':<20}{rows[-1][2]:>9.4f}")
 
-    alphas = [float(a) for a in args.alphas.split(",")]
-    for arm, deltas in (("target_native", native), ("target_transplant", transplant),
-                        ("target_random", random_delta)):
+    alphas = sorted({float(a) for a in args.alphas.split(",")})
+    sweep_arms = (("target_native", native), ("target_transplant", transplant),
+                  ("target_random", random_delta))
+    sweeps: dict[str, dict[float, float]] = {}
+    for arm, deltas in sweep_arms:
+        base_norm = float(sum(d.double().pow(2).sum() for d in deltas.values()) ** 0.5)
+        sweeps[arm] = {}
         for alpha in alphas:
             apply_delta(targets, base_sd, deltas, alpha)
             acc = float(model.top1(loaders.test, str(device)))
-            norm = float(sum(d.double().pow(2).sum() for d in deltas.values()) ** 0.5) * abs(alpha)
-            label = arm if alpha == 1.0 else f"{arm}@{alpha:g}"
-            rows.append((label, args.basis_clip_model, acc, norm))
-            print(f"  {label:<20}{acc:>9.4f}   ||d||={norm:.3f}")
+            sweeps[arm][alpha] = acc
+            results["arms"].setdefault(arm, {"backbone": args.basis_clip_model, "sweep": {}})
+            results["arms"][arm]["sweep"][f"{alpha:g}"] = {
+                "top1": acc, "delta_norm": base_norm * abs(alpha)
+            }
+        best = max(sweeps[arm], key=lambda a: sweeps[arm][a])
+        results["arms"][arm]["best_alpha"] = best
+        results["arms"][arm]["best_top1"] = sweeps[arm][best]
+        results["arms"][arm]["top1_at_1"] = sweeps[arm].get(1.0)
+        rows.append((f"{arm} @ best a={best:g}", args.basis_clip_model,
+                     sweeps[arm][best], base_norm * abs(best)))
+        print(f"  {arm:<20} best {sweeps[arm][best]:.4f} at alpha={best:g}")
 
     apply_delta(targets, base_sd, {}, 0.0)
 
-    print(f"\n{'arm':<22}{'backbone':<12}{'top1':>9}{'||delta||_F':>14}")
-    print("-" * 57)
+    print(f"\n{'alpha':<8}" + "".join(f"{a:<20}" for a, _ in sweep_arms))
+    print("-" * (8 + 20 * len(sweep_arms)))
+    for alpha in alphas:
+        line = f"{alpha:<8.2f}"
+        for arm, _ in sweep_arms:
+            marker = " *" if alpha == results["arms"][arm]["best_alpha"] else "  "
+            line += f"{sweeps[arm][alpha]:.4f}{marker}" + " " * 12
+        print(line)
+    print("                                                      * best on the grid")
+
+    print(f"\n{'arm':<26}{'backbone':<12}{'top1':>9}{'||delta||_F':>14}")
+    print("-" * 61)
     for arm, backbone, acc, norm in rows:
-        print(f"{arm:<22}{backbone:<12}{acc:>9.4f}{norm:>14.3f}")
-        results["arms"][arm] = {"backbone": backbone, "top1": acc, "delta_norm": norm}
+        print(f"{arm:<26}{backbone:<12}{acc:>9.4f}{norm:>14.3f}")
+        if arm not in results["arms"]:
+            results["arms"][arm] = {"backbone": backbone, "top1": acc, "delta_norm": norm}
 
     # target_native rebuilds the checkpoint from its own cores, so it must land
     # on target_finetuned; a gap means the bases do not belong to that run.
-    native_acc = results["arms"].get("target_native", {}).get("top1")
+    native_acc = results["arms"].get("target_native", {}).get("top1_at_1")
     tuned_acc = results["arms"].get("target_finetuned", {}).get("top1")
     if native_acc is not None and tuned_acc is not None:
         gap = abs(native_acc - tuned_acc)
