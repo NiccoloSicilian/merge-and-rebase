@@ -338,23 +338,10 @@ def main() -> None:
     own = native_cores(basis_state, base_cpu, bases)
     print(f"{len(bases)} bases | {len(own)} native cores | {len(foreign)} foreign cores")
 
-    transplant, skipped = delta_from(foreign, bases)
     native, _ = delta_from(own, bases)
-    if skipped:
-        print(f"skipped {len(skipped)}: {'; '.join(skipped[:4])}{'...' if len(skipped) > 4 else ''}")
-    print(f"transplanted {len(transplant)} matrices")
-
-    # A Gaussian core matched per matrix to the transplant's Frobenius norm:
-    # the same movement, in the same subspace, carrying no task.
-    generator = torch.Generator().manual_seed(args.seed)
-    matched = {}
-    for name in transplant:
-        draw = torch.randn(foreign[name].shape, generator=generator)
-        matched[name] = draw * (foreign[name].float().norm() / draw.norm().clamp_min(1e-12))
-    random_delta, _ = delta_from(matched, bases)
 
     aligned_cores, alignment = align_cores(foreign, source_bases, bases)
-    aligned, aligned_skipped = delta_from(aligned_cores, bases)
+    aligned, skipped = delta_from(aligned_cores, bases)
     if alignment:
         cos_in = sum(v["cos_in"] for v in alignment.values()) / len(alignment)
         outs = [v["cos_out"] for v in alignment.values() if "cos_out" in v]
@@ -367,10 +354,21 @@ def main() -> None:
             "matrices": len(alignment), "mean_cos_in": cos_in, "mean_cos_out": cos_out,
             "per_matrix": alignment,
         }
-    print(f"aligned {len(aligned)} matrices"
-          + (f", skipped {len(aligned_skipped)}" if aligned_skipped else ""))
+    if skipped:
+        print(f"skipped {len(skipped)}: {'; '.join(skipped[:4])}{'...' if len(skipped) > 4 else ''}")
+    print(f"transplanted {len(aligned)} matrices")
 
-    results["transplanted_matrices"] = len(transplant)
+    # A Gaussian core matched per matrix to the transplant's Frobenius norm:
+    # the same movement, in the same subspace, carrying no task.
+    generator = torch.Generator().manual_seed(args.seed)
+    matched = {}
+    for name in aligned_cores:
+        reference = aligned_cores[name].float()
+        draw = torch.randn(reference.shape, generator=generator)
+        matched[name] = draw * (reference.norm() / draw.norm().clamp_min(1e-12))
+    random_delta, _ = delta_from(matched, bases)
+
+    results["transplanted_matrices"] = len(aligned)
     results["skipped"] = skipped
 
     apply_state(targets, base_sd, {})
@@ -384,8 +382,8 @@ def main() -> None:
     print(f"  {'target_finetuned':<20}{rows[-1][2]:>9.4f}")
 
     alphas = sorted({float(a) for a in args.alphas.split(",")})
-    sweep_arms = (("target_native", native), ("target_transplant", transplant),
-                  ("target_transplant_aligned", aligned), ("target_random", random_delta))
+    sweep_arms = (("target_native", native), ("target_transplant", aligned),
+                  ("target_random", random_delta))
     sweeps: dict[str, dict[float, float]] = {}
     for arm, deltas in sweep_arms:
         base_norm = float(sum(d.double().pow(2).sum() for d in deltas.values()) ** 0.5)
