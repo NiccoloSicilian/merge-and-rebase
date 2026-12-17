@@ -54,7 +54,12 @@ from .reference_tasks import (
 from .reference_tasks import (
     validate_vision_tasks as _validate_vision_tasks_shared,
 )
-from .optimizers import perturb_merge_aware_optimizers, restore_merge_aware_optimizers
+from .optimizers import (
+    MergOPT,
+    assert_merge_aware_optimizers_ran,
+    perturb_merge_aware_optimizers,
+    restore_merge_aware_optimizers,
+)
 from .regularizers.base import (
     BatchOverride,
     checkpoint_payload_from_prepared,
@@ -1029,6 +1034,16 @@ def train_task(
         prepared=prepared_regularizer,
     )
 
+    for bundle in optimizer_bundles:
+        if isinstance(bundle.optimizer, MergOPT):
+            group = bundle.optimizer.param_groups[0]
+            print(
+                f"[{task}] merge-aware optimizer on '{bundle.name}': {bundle.optimizer} "
+                f"(mu={group['mergopt_mu']}, b={group['mergopt_b']}, "
+                f"k_max={group['mergopt_k_max']})",
+                flush=True,
+            )
+
     ckpt_paths = _task_checkpoint_paths(
         out_dir=out_dir,
         build_cfg=build_cfg,
@@ -1327,6 +1342,21 @@ def train_task(
         # An unfinished accumulation window would leave the merge offset on the
         # weights, and validation below would score the perturbed model.
         restore_merge_aware_optimizers(bundle.optimizer for bundle in optimizer_bundles)
+        # A MergOPT that was never perturbed is plain fine-tuning wearing the
+        # method's name, and it produces a plausible number rather than an
+        # error. Catch it after the first epoch, not after the whole suite.
+        assert_merge_aware_optimizers_ran(
+            (bundle.optimizer for bundle in optimizer_bundles),
+            context=f" during epoch {epoch} of task {task}",
+        )
+        for bundle in optimizer_bundles:
+            if isinstance(bundle.optimizer, MergOPT) and epoch == 1:
+                print(
+                    f"[{task}] merge offsets drawn this epoch: "
+                    f"{bundle.optimizer.perturbations}, last ||offset||="
+                    f"{bundle.optimizer.displaced:.4g}",
+                    flush=True,
+                )
 
         # val/test
         set_linear_attention_ramp_step(model, step=global_update_step)

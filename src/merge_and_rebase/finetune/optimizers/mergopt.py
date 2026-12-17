@@ -127,6 +127,12 @@ class MergOPT(optim.Optimizer):
         self._generators: dict[tuple[str, int], torch.Generator] = {}
         self._clean: dict[nn.Parameter, torch.Tensor] = {}
         self._coefficients: tuple[float, ...] = ()
+        #: How many offsets have actually been drawn. A training loop that
+        #: never calls `perturb` runs the base optimizer and nothing else,
+        #: which is indistinguishable from the method working badly unless
+        #: somebody counts.
+        self.perturbations = 0
+        self.displaced = 0.0
 
     @property
     def perturbed(self) -> bool:
@@ -205,6 +211,11 @@ class MergOPT(optim.Optimizer):
                 param.add_(offset.mul_(coefficient).to(param.dtype))
 
         self._coefficients = tuple(coefficients)
+        self.perturbations += 1
+        if self._clean:
+            self.displaced = float(
+                sum((p.detach() - clean).double().pow(2).sum() for p, clean in self._clean.items()) ** 0.5
+            )
         return self._coefficients
 
     @torch.no_grad()
@@ -265,6 +276,27 @@ class MergOPT(optim.Optimizer):
             f"mu={group.get('mergopt_mu', DEFAULT_MU)}, b={group.get('mergopt_b', DEFAULT_B)}, "
             f"k_max={group.get('mergopt_k_max', DEFAULT_K_MAX)}, alpha_set={list(self.alpha_set)})"
         )
+
+
+def assert_merge_aware_optimizers_ran(
+    optimizers: Iterable[optim.Optimizer], *, context: str = ""
+) -> None:
+    """Fail if a merge-aware optimizer was built but never perturbed.
+
+    The failure mode this exists for is silent: the offset is what makes the method the method, so
+    a loop that never draws one trains with the base optimizer and produces a run that is
+    indistinguishable from plain fine-tuning except by its name. That is a wrong number in a table,
+    not a crash, so it has to be checked rather than hoped for.
+    """
+
+    for optimizer in optimizers:
+        if isinstance(optimizer, MergOPT) and optimizer.perturbations == 0:
+            raise RuntimeError(
+                f"MergOPT was constructed but perturb() was never called{context}. "
+                "The training loop is running the base optimizer alone, so the run would be "
+                "plain fine-tuning under another name. The loop must call "
+                "perturb_merge_aware_optimizers() before each accumulation window."
+            )
 
 
 def perturb_merge_aware_optimizers(optimizers: Iterable[optim.Optimizer]) -> None:
