@@ -197,6 +197,76 @@ def subspace_overlap(left: torch.Tensor, right: torch.Tensor) -> float:
 # ── gradient statistics ────────────────────────────────────────────────────
 
 
+def input_modules(
+    model: nn.Module,
+    matrices: Sequence[tuple[str, nn.Parameter]],
+    probe: Callable[[], Any] | None = None,
+) -> tuple[dict[str, nn.Module], list[str]]:
+    """Map each matrix to the module whose forward input it multiplies.
+
+    A weight ``W`` of a module ``m`` is applied to ``m``'s input, so a forward pre-hook on ``m``
+    sees exactly the ``H`` whose covariance we want. That covers the 36 ``Linear`` weights and the
+    12 fused ``in_proj_weight`` tensors of an open_clip ViT-B/32 visual tower.
+
+    Holding the tensor is not sufficient evidence, which is the trap here: ``proj`` and
+    ``positional_embedding`` are attributes of the ``VisionTransformer`` itself, so a name-based
+    match hands them the root module, whose forward input is the image rather than the 768-wide
+    activation they act on. ``proj`` is applied as ``x @ proj`` on the pooled feature and
+    ``positional_embedding`` is *added* rather than multiplied, so no input covariance is defined
+    for it at all.
+
+    So the candidate is confirmed by observation, not by naming: ``probe`` runs one forward with
+    recording hooks, and a module is kept only when the input it actually receives has the width
+    the weight consumes. Without a probe the check falls back to what can be settled statically,
+    which is ``Linear.in_features``.
+    """
+
+    owners = dict(model.named_modules())
+    candidates: dict[str, nn.Module] = {}
+    unresolved: list[str] = []
+    widths: dict[str, int] = {}
+    for name, param in matrices:
+        owner_name = name.rsplit(".", 1)[0] if "." in name else ""
+        owner = owners.get(owner_name)
+        leaf = name.rsplit(".", 1)[-1]
+        if owner is not None and owner is not model and getattr(owner, leaf, None) is param:
+            candidates[name] = owner
+            widths[name] = int(param.shape[1])
+        else:
+            unresolved.append(name)
+
+    if probe is None:
+        resolved = {}
+        for name, owner in candidates.items():
+            if isinstance(owner, nn.Linear) and owner.in_features != widths[name]:
+                unresolved.append(name)
+            else:
+                resolved[name] = owner
+        return resolved, sorted(unresolved)
+
+    observed: dict[str, int] = {}
+    handles = []
+    for name, owner in candidates.items():
+        def record(_module, args, _name=name):
+            if args and isinstance(args[0], torch.Tensor):
+                observed.setdefault(_name, int(args[0].shape[-1]))
+        handles.append(owner.register_forward_pre_hook(record))
+    try:
+        with torch.no_grad():
+            probe()
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    resolved = {}
+    for name, owner in candidates.items():
+        if observed.get(name) == widths[name]:
+            resolved[name] = owner
+        else:
+            unresolved.append(name)
+    return resolved, sorted(unresolved)
+
+
 @torch.enable_grad()
 def accumulate_grams(
     *,
@@ -211,6 +281,7 @@ def accumulate_grams(
     objective: Callable[..., torch.Tensor] | None = None,
     micro_batches: int = 1,
     need_outputs: bool = True,
+    input_statistic: str = "gradient",
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], int]:
     """``E[G^T G]`` and ``E[G G^T]`` over ``batches`` aggregated-batch gradients.
 
@@ -277,6 +348,60 @@ def accumulate_grams(
         if need_outputs
         else {}
     )
+    statistic = str(input_statistic).strip().lower()
+    if statistic not in {"gradient", "activation"}:
+        raise ValueError(
+            f"input_statistic must be 'gradient' or 'activation', got {input_statistic!r}"
+        )
+
+    # Which names the input Gram comes from the activations for, and which keep
+    # the gradient form. Empty in the default mode, so nothing below changes.
+    activation_names: set[str] = set()
+    handles: list[Any] = []
+    if statistic == "activation":
+        # One probe forward settles which modules actually receive the width
+        # their weight consumes; a name match alone would hand the root module
+        # the tensors it merely holds.
+        def _probe() -> None:
+            try:
+                batch = next(iter(loader))
+            except StopIteration as exc:
+                raise RuntimeError("the loader is empty; cannot probe input widths") from exc
+            if objective is not None:
+                objective(model, batch, device, generator)
+            else:
+                model(batch[0].to(device, non_blocking=True))
+
+        resolved, unresolved = input_modules(model, matrices, probe=_probe)
+        activation_names = set(resolved)
+        if unresolved and log is not None:
+            log(
+                f"activation input statistic: {len(resolved)} matrices hooked, "
+                f"{len(unresolved)} have no input module and keep the gradient Gram "
+                f"({', '.join(unresolved[:3])}{'...' if len(unresolved) > 3 else ''})"
+            )
+        widths = {name: param.shape[1] for name, param in matrices}
+
+        def _make_hook(name: str):
+            def hook(_module, args):
+                if not args:
+                    return
+                activations = args[0]
+                if not isinstance(activations, torch.Tensor):
+                    return
+                if activations.shape[-1] != widths[name]:
+                    raise RuntimeError(
+                        f"{name}: hooked input has width {activations.shape[-1]} but the weight "
+                        f"expects {widths[name]}; the parameter was mapped to the wrong module"
+                    )
+                with torch.no_grad():
+                    flat = activations.detach().reshape(-1, activations.shape[-1]).float()
+                    inputs[name] += flat.T @ flat
+            return hook
+
+        for name, module in resolved.items():
+            handles.append(module.register_forward_pre_hook(_make_hook(name)))
+
     was_training = model.training
     model.eval()
     iterator = iter(loader)
@@ -313,12 +438,15 @@ def accumulate_grams(
                 if param.grad is None:
                     continue
                 gradient = param.grad.float()
-                inputs[name] += gradient.T @ gradient
+                if name not in activation_names:
+                    inputs[name] += gradient.T @ gradient
                 if need_outputs:
                     outputs[name] += gradient @ gradient.T
         seen += 1
         if log is not None and (index + 1) % 10 == 0:
             log(f"{kind} statistics: {index + 1}/{batches} batches")
+    for handle in handles:
+        handle.remove()
     model.zero_grad(set_to_none=True)
     model.train(was_training)
     # These forwards ran with gradients enabled, so the runtime feature cache now
@@ -328,7 +456,14 @@ def accumulate_grams(
 
     clear_runtime_feature_cache(model)
     for name in inputs:
-        inputs[name] /= max(seen, 1)
+        # The hooks fire once per forward and the gradient term once per
+        # aggregated batch, so the two are divided by different counts. The
+        # basis does not depend on either -- the generalised problem is
+        # invariant to the numerator's scale and the ridge is relative to the
+        # denominator's own trace -- but the reported diagnostics are easier to
+        # read when both sides are per-batch means.
+        divisor = max(seen, 1) * (micro if name in activation_names else 1)
+        inputs[name] /= divisor
         if need_outputs:
             outputs[name] /= max(seen, 1)
     return inputs, outputs, seen
@@ -466,6 +601,7 @@ def cache_key(
     no_reference: bool,
     batches: int,
     no_task: bool = False,
+    input_statistic: str = "gradient",
     reference_datasets: Sequence[str],
     seed: int,
     gram_batch_size: int = 0,
@@ -490,6 +626,8 @@ def cache_key(
     # vision path -- keep pointing at the bases already on disk.
     if no_task:
         knobs["no_task"] = True
+    if input_statistic != "gradient":
+        knobs["input_statistic"] = input_statistic
     if gram_batch_size:
         knobs["gram_batch_size"] = gram_batch_size
     if head_warmup_steps:
@@ -507,6 +645,8 @@ def cache_key(
         parts.append("noref")
     if no_task:
         parts.append("notask")
+    if input_statistic != "gradient":
+        parts.append("act")
     return "subspace_" + "_".join(parts) + f"_{digest}.pt"
 
 

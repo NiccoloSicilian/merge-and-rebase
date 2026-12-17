@@ -83,6 +83,13 @@ _DEFAULTS: dict[str, Any] = {
     # task to separate exactly those. Keep it for the lower bound it gives on
     # rho, not as a claim about the criterion.
     "no_task": False,
+    # The input-side Gram. "gradient" is the method as published: A = E[G^T G],
+    # which for a linear layer is E[||d||^2 x x^T] -- the input covariance
+    # weighted by how much error the example carries. "activation" drops that
+    # weighting and uses E[x x^T] directly, the plain second moment of what the
+    # layer reads, which is K-FAC's A factor in its standard form. The output
+    # side stays E[G G^T] either way.
+    "input_statistic": "gradient",
     # C = diag(c) instead of a free k x k core: the delta becomes
     # sum_i c_i u_i v_i^T, k parameters per matrix instead of k^2. Only
     # meaningful two-sided, since it pairs the i-th output direction with the
@@ -245,6 +252,7 @@ class SubspaceFinetune:
             "subspace_delta": float(settings["delta"]),
             "subspace_one_sided": bool(settings["one_sided"]),
             "subspace_no_reference": bool(settings["no_reference"]),
+            "subspace_input_statistic": str(settings["input_statistic"]),
             "subspace_non_matrices": len(extra),
         }
         return opt, scheduler, info
@@ -282,6 +290,12 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
     settings["random_bases"] = bool(settings["random_bases"])
     settings["reference_only"] = bool(settings["reference_only"])
     settings["no_task"] = bool(settings["no_task"])
+    settings["input_statistic"] = str(settings["input_statistic"]).strip().lower()
+    if settings["input_statistic"] not in {"gradient", "activation"}:
+        raise ValueError(
+            "strategy.params.subspace.input_statistic must be 'gradient' or 'activation', "
+            f"got {settings['input_statistic']!r}"
+        )
     settings["diagonal_core"] = bool(settings["diagonal_core"])
     settings["rebuild"] = bool(settings["rebuild"])
     settings["save_spectrum"] = bool(settings["save_spectrum"])
@@ -463,6 +477,7 @@ def _bases(
         one_sided=settings["one_sided"],
         no_reference=settings["no_reference"],
         no_task=settings["no_task"],
+        input_statistic=settings["input_statistic"],
         batches=settings["batches"],
         reference_datasets=settings["reference_datasets"],
         seed=seed,
@@ -547,6 +562,7 @@ def _bases(
             kind="task",
             device=device,
             log=log,
+            input_statistic=settings["input_statistic"],
         )
     dead = [] if (settings["reference_only"] or settings["no_task"]) else [
         name for name, _ in matrices if float(torch.diagonal(task_inputs[name]).sum()) <= 0
@@ -607,6 +623,7 @@ def _bases(
                 device=device,
                 generator=generator,
                 log=log,
+                input_statistic=settings["input_statistic"],
             )
             for name, _ in matrices:
                 reference_inputs[name] += partial_inputs[name]
