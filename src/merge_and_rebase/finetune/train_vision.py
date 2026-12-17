@@ -171,6 +171,43 @@ def _collect_regularizer_loss_metrics(model: nn.Module) -> dict[str, float]:
     return metrics
 
 
+def _subspace_parameterization_payload(model: nn.Module) -> dict[str, Any] | None:
+    """The cores and the frozen bases, for a model trained with ``strategy.name = subspace``.
+
+    ``_materialized_state_dict`` folds ``W_0 + U C V^T`` into the ordinary weight tensors and drops
+    the cores, which is what lets every downstream consumer treat the expert as a plain state dict.
+    That stays the default and this does not change it: the payload below is additive, under its own
+    key, and read by nothing in the normal path.
+
+    Both halves are kept. ``C`` alone cannot be reconstructed from a checkpoint, because the bases
+    are non-persistent buffers and the basis cache is keyed by settings a reader may not have; with
+    ``U`` and ``V`` beside it the file is self-contained, which is what makes transplanting a core
+    between two runs possible at all. Costs roughly 75 MB on a ViT-B/32 at k=128, against 3 MB for
+    the cores alone.
+    """
+
+    module = getattr(model, "_subspace_module", None)
+    if module is None:
+        return None
+
+    cores: dict[str, torch.Tensor] = {}
+    input_bases: dict[str, torch.Tensor] = {}
+    output_bases: dict[str, torch.Tensor] = {}
+    for index, name in enumerate(module.names):
+        cores[name] = module.params[index].detach().cpu().clone()
+        input_bases[name] = getattr(module, f"basis_{index}").detach().cpu().clone()
+        output = getattr(module, f"output_basis_{index}", None)
+        if output is not None:
+            output_bases[name] = output.detach().cpu().clone()
+    return {
+        "cores": cores,
+        "input_bases": input_bases,
+        "output_bases": output_bases,
+        "diagonal": bool(getattr(module, "_diagonal", False)),
+        "one_sided": not output_bases,
+    }
+
+
 def _optimizer_lr_metrics(*, task: str, optimizer: torch.optim.Optimizer) -> dict[str, float]:
     metrics = {f"train/{task}/lr": float(optimizer.param_groups[0]["lr"])}
     for group in optimizer.param_groups:
@@ -483,6 +520,7 @@ def train_task(
     device: str,
     out_dir: Path,
     save_format: str,  # "full"|"head"|"peft"
+    save_subspace_cores: bool = False,
     save_checkpoints: bool = True,
     save_last_epoch: bool = False,
     train_preprocess: str = "eval",
@@ -1068,6 +1106,15 @@ def train_task(
         payload["patched_attn"] = patched_attn
         if attn_patch_cfg is not None:
             payload["attn_patch_cfg"] = attn_patch_cfg
+
+        if include_weights and save_subspace_cores:
+            subspace_payload = _subspace_parameterization_payload(model)
+            if subspace_payload is None:
+                raise ValueError(
+                    "output.save_subspace_cores is set but this model has no subspace "
+                    "parameterisation; it applies only to strategy.name = subspace."
+                )
+            payload["subspace_parameterization"] = subspace_payload
 
         if include_weights:
             if save_format == "full":
@@ -1957,6 +2004,7 @@ def main() -> None:
                 )
             )
             save_format = str(_get(task_cfg, "output.save_format", save_format_default))
+            save_subspace_cores = bool(_get(task_cfg, "output.save_subspace_cores", False))
             save_checkpoints = bool(_get(task_cfg, "output.save_checkpoints", True))
             save_last_epoch = bool(_get(task_cfg, "output.save_last_epoch", save_last_epoch_default))
             init_checkpoint = _resolve_task_init_checkpoint(_get(task_cfg, "initialization.checkpoint", None), task)
@@ -2006,6 +2054,7 @@ def main() -> None:
                     "device": str(device),
                     "out_dir": task_out_dir,
                     "save_format": save_format,
+                    "save_subspace_cores": save_subspace_cores,
                     "save_checkpoints": save_checkpoints,
                     "save_last_epoch": save_last_epoch,
                     "init_checkpoint": init_checkpoint,
