@@ -183,6 +183,62 @@ def delta_from(
     return deltas, skipped
 
 
+def procrustes(target: torch.Tensor, source: torch.Tensor) -> tuple[torch.Tensor, float, float]:
+    """``Q`` minimising ``|| target Q - source ||_F`` over orthogonal ``Q``, with its residual.
+
+    ``top_directions`` ends in a QR, so a basis is *an* orthonormal basis of the span and not a
+    canonical one: the same subspace, solved twice, comes back rotated. ``C[i, j]`` therefore names
+    "direction i of U_s against direction j of V_s", and dropping it into another run's basis
+    silently reinterprets those indices. Aligning first removes that nuisance, leaving the question
+    of whether the core carries content rather than whether two QRs happened to agree.
+
+    The solution is the usual one: with ``target^T source = W S Z^T``, ``Q = W Z^T``. The singular
+    values are the cosines of the principal angles between the two spans, so their mean reports how
+    much of an alignment was available -- near 1.0 the subspaces coincide, near ``sqrt(k/n)`` they
+    are no closer than two random ones and no rotation can help.
+    """
+
+    overlap = (target.double().T @ source.double())
+    W, S, Zh = torch.linalg.svd(overlap, full_matrices=False)
+    Q = (W @ Zh).float()
+    # ||target Q - source||_F^2 = 2k - 2*sum(S), both bases being orthonormal.
+    k = target.shape[1]
+    residual = float((2 * k - 2 * float(S.sum())) ** 0.5)
+    return Q, float(S.mean()), residual
+
+
+def align_cores(
+    cores: dict[str, torch.Tensor],
+    source_bases: dict[str, dict[str, torch.Tensor | None]],
+    target_bases: dict[str, dict[str, torch.Tensor | None]],
+) -> tuple[dict[str, torch.Tensor], dict[str, dict[str, float]]]:
+    """Rotate each core from its own basis into the target's: ``C' = Q_u C Q_v^T``."""
+
+    aligned: dict[str, torch.Tensor] = {}
+    report: dict[str, dict[str, float]] = {}
+    for name, core in cores.items():
+        src, dst = source_bases.get(name), target_bases.get(name)
+        if src is None or dst is None:
+            continue
+        V_s, V_t = src["basis"].float(), dst["basis"].float()
+        U_s, U_t = src.get("output_basis"), dst.get("output_basis")
+        if V_s.shape != V_t.shape:
+            continue
+        Q_v, cos_v, res_v = procrustes(V_t, V_s)
+        entry = {"cos_in": cos_v, "residual_in": res_v}
+        if U_s is None or U_t is None:
+            aligned[name] = core.float() @ Q_v.T
+        else:
+            U_s, U_t = U_s.float(), U_t.float()
+            if U_s.shape != U_t.shape:
+                continue
+            Q_u, cos_u, res_u = procrustes(U_t, U_s)
+            entry.update({"cos_out": cos_u, "residual_out": res_u})
+            aligned[name] = Q_u @ core.float() @ Q_v.T
+        report[name] = entry
+    return aligned, report
+
+
 @torch.no_grad()
 def apply_delta(
     targets: dict[str, torch.Tensor],
@@ -277,6 +333,7 @@ def main() -> None:
     base_cpu = {k: v.cpu() for k, v in base_sd.items()}
 
     bases = resolve_bases(basis_root, args.task, basis_payload)
+    source_bases = resolve_bases(core_root, args.task, core_payload)
     foreign = cores_from(core_payload, core_ckpt)
     own = native_cores(basis_state, base_cpu, bases)
     print(f"{len(bases)} bases | {len(own)} native cores | {len(foreign)} foreign cores")
@@ -296,6 +353,23 @@ def main() -> None:
         matched[name] = draw * (foreign[name].float().norm() / draw.norm().clamp_min(1e-12))
     random_delta, _ = delta_from(matched, bases)
 
+    aligned_cores, alignment = align_cores(foreign, source_bases, bases)
+    aligned, aligned_skipped = delta_from(aligned_cores, bases)
+    if alignment:
+        cos_in = sum(v["cos_in"] for v in alignment.values()) / len(alignment)
+        outs = [v["cos_out"] for v in alignment.values() if "cos_out" in v]
+        cos_out = sum(outs) / len(outs) if outs else float("nan")
+        # sqrt(k/n) is where two independent subspaces of this size already sit,
+        # so the alignment is only meaningful above it.
+        print(f"procrustes over {len(alignment)} matrices: mean principal cosine "
+              f"in={cos_in:.4f} out={cos_out:.4f}")
+        results["alignment"] = {
+            "matrices": len(alignment), "mean_cos_in": cos_in, "mean_cos_out": cos_out,
+            "per_matrix": alignment,
+        }
+    print(f"aligned {len(aligned)} matrices"
+          + (f", skipped {len(aligned_skipped)}" if aligned_skipped else ""))
+
     results["transplanted_matrices"] = len(transplant)
     results["skipped"] = skipped
 
@@ -311,7 +385,7 @@ def main() -> None:
 
     alphas = sorted({float(a) for a in args.alphas.split(",")})
     sweep_arms = (("target_native", native), ("target_transplant", transplant),
-                  ("target_random", random_delta))
+                  ("target_transplant_aligned", aligned), ("target_random", random_delta))
     sweeps: dict[str, dict[float, float]] = {}
     for arm, deltas in sweep_arms:
         base_norm = float(sum(d.double().pow(2).sum() for d in deltas.values()) ** 0.5)
