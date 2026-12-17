@@ -193,19 +193,21 @@ def apply_delta(
             target.add_(deltas[name].to(target.device, target.dtype), alpha=scale)
 
 
-def main() -> None:
-    args = parse_args()
-    device = torch.device(args.device)
-    torch.set_float32_matmul_precision(args.matmul_precision)
+def build_arena(
+    args: argparse.Namespace, clip_model: str, device: torch.device
+) -> tuple[Any, Any, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """A model, its loader and its zero-shot head, plus theta_0 and the writable tensors.
+
+    Each backbone gets its own loader and its own head: the preprocessing is nominally the same
+    224x224 for both, but the text towers are different models, so the zero-shot classifier has to
+    be rebuilt rather than carried across.
+    """
 
     cfg = OpenClipBuildConfig(
-        loader="openclip", model_name=args.basis_clip_model, pretrained=args.clip_pretrained,
+        loader="openclip", model_name=clip_model, pretrained=args.clip_pretrained,
         device=str(args.device), dtype="fp32", prompt_templates=get_templates(args.task),
     )
     model = build_image_encoder(build_cfg=cfg, device=device)
-    base_sd = {k: v.detach().clone().to(device) for k, v in model.state_dict().items()}
-    targets = {**dict(model.named_parameters()), **dict(model.named_buffers())}
-
     hf_path, hf_config, split_map = _vision_spec(args.task)
     splits = load_hf_splits(hf_path, config=hf_config, requested_splits=list(set(split_map.values())))
     loaders = build_vision_loaders(
@@ -214,19 +216,63 @@ def main() -> None:
         val_fraction=args.val_fraction, seed=args.seed, shuffle_train=False,
     )
     model.clip_model.build_zeroshot_text_features(
-        list(loaders.classnames), cfg, cache_dir=args.head_cache, cache_tag=f"zs_{args.task}"
+        list(loaders.classnames), cfg, cache_dir=args.head_cache,
+        cache_tag=f"zs_{clip_model}_{args.task}",
     )
-    print(f"{args.task}: {loaders.sizes['test']} test images, {len(loaders.classnames)} classes")
+    base_sd = {k: v.detach().clone().to(device) for k, v in model.state_dict().items()}
+    targets = {**dict(model.named_parameters()), **dict(model.named_buffers())}
+    return model, loaders, base_sd, targets
+
+
+@torch.no_grad()
+def apply_state(
+    targets: dict[str, torch.Tensor], base_sd: dict[str, torch.Tensor], state: dict[str, torch.Tensor]
+) -> None:
+    """Load a checkpoint's weights outright, for the arms that are not a delta."""
+
+    for name, target in targets.items():
+        source = state.get(name, base_sd.get(name))
+        if source is not None:
+            target.copy_(source.to(target.device, target.dtype))
+
+
+def main() -> None:
+    args = parse_args()
+    device = torch.device(args.device)
+    torch.set_float32_matmul_precision(args.matmul_precision)
 
     basis_root, core_root = Path(args.basis_root), Path(args.core_root)
     basis_ckpt = find_checkpoint(basis_root, args.stem, args.task, args.basis_clip_model, args.clip_pretrained)
     core_ckpt = find_checkpoint(core_root, args.stem, args.task, args.core_clip_model, args.clip_pretrained)
     basis_state, basis_payload = load_payload(basis_ckpt)
-    _core_state, core_payload = load_payload(core_ckpt)
+    core_state, core_payload = load_payload(core_ckpt)
+
+    results: dict[str, Any] = {"task": args.task, "config": vars(args), "arms": {}}
+    rows: list[tuple[str, str, float, float]] = []
+
+    # ---- source backbone: the model C was fitted on ----
+    print(f"=== source {args.core_clip_model} ===")
+    model, loaders, base_sd, targets = build_arena(args, args.core_clip_model, device)
+    print(f"{args.task}: {loaders.sizes['test']} test images, {len(loaders.classnames)} classes")
+    for arm, state in (("source_zero_shot", {}), ("source_finetuned", core_state)):
+        apply_state(targets, base_sd, state)
+        acc = float(model.top1(loaders.test, str(device)))
+        norm = float(sum((state[k].float().cpu() - base_sd[k].float().cpu()).pow(2).sum()
+                         for k in state if k in base_sd) ** 0.5) if state else 0.0
+        rows.append((arm, args.core_clip_model, acc, norm))
+        print(f"  {arm:<20}{acc:>9.4f}")
+    del model, loaders, base_sd, targets
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    # ---- target backbone: the model the core is transplanted into ----
+    print(f"\n=== target {args.basis_clip_model} ===")
+    model, loaders, base_sd, targets = build_arena(args, args.basis_clip_model, device)
+    base_cpu = {k: v.cpu() for k, v in base_sd.items()}
 
     bases = resolve_bases(basis_root, args.task, basis_payload)
     foreign = cores_from(core_payload, core_ckpt)
-    own = native_cores(basis_state, {k: v.cpu() for k, v in base_sd.items()}, bases)
+    own = native_cores(basis_state, base_cpu, bases)
     print(f"{len(bases)} bases | {len(own)} native cores | {len(foreign)} foreign cores")
 
     transplant, skipped = delta_from(foreign, bases)
@@ -236,41 +282,56 @@ def main() -> None:
     print(f"transplanted {len(transplant)} matrices")
 
     # A Gaussian core matched per matrix to the transplant's Frobenius norm:
-    # the same amount of movement, in the same subspace, carrying no task.
+    # the same movement, in the same subspace, carrying no task.
     generator = torch.Generator().manual_seed(args.seed)
-    matched = {
-        name: (lambda c: c * (foreign[name].float().norm() / c.norm().clamp_min(1e-12)))(
-            torch.randn(foreign[name].shape, generator=generator)
-        )
-        for name in transplant
-    }
+    matched = {}
+    for name in transplant:
+        draw = torch.randn(foreign[name].shape, generator=generator)
+        matched[name] = draw * (foreign[name].float().norm() / draw.norm().clamp_min(1e-12))
     random_delta, _ = delta_from(matched, bases)
 
-    arms: dict[str, dict[str, torch.Tensor]] = {
-        "zero_shot": {},
-        "native": native,
-        "transplant": transplant,
-        "random": random_delta,
-    }
-    alphas = [float(a) for a in args.alphas.split(",")]
-    results: dict[str, Any] = {
-        "task": args.task, "config": vars(args),
-        "transplanted_matrices": len(transplant), "skipped": skipped, "arms": {},
-    }
+    results["transplanted_matrices"] = len(transplant)
+    results["skipped"] = skipped
 
-    print(f"\n{'arm':<14}{'alpha':>7}{'top1':>9}   ||delta||_F")
-    print("-" * 48)
-    for arm, deltas in arms.items():
-        for alpha in ([1.0] if arm == "zero_shot" else alphas):
+    apply_state(targets, base_sd, {})
+    rows.append(("target_zero_shot", args.basis_clip_model,
+                 float(model.top1(loaders.test, str(device))), 0.0))
+    print(f"  {'target_zero_shot':<20}{rows[-1][2]:>9.4f}")
+
+    apply_state(targets, base_sd, basis_state)
+    rows.append(("target_finetuned", args.basis_clip_model,
+                 float(model.top1(loaders.test, str(device))), 0.0))
+    print(f"  {'target_finetuned':<20}{rows[-1][2]:>9.4f}")
+
+    alphas = [float(a) for a in args.alphas.split(",")]
+    for arm, deltas in (("target_native", native), ("target_transplant", transplant),
+                        ("target_random", random_delta)):
+        for alpha in alphas:
             apply_delta(targets, base_sd, deltas, alpha)
             acc = float(model.top1(loaders.test, str(device)))
             norm = float(sum(d.double().pow(2).sum() for d in deltas.values()) ** 0.5) * abs(alpha)
-            results["arms"].setdefault(arm, {})[f"{alpha:g}"] = {"top1": acc, "delta_norm": norm}
-            print(f"{arm:<14}{alpha:>7.2f}{acc:>9.4f}   {norm:>10.3f}")
-            if arm == "zero_shot":
-                break
+            label = arm if alpha == 1.0 else f"{arm}@{alpha:g}"
+            rows.append((label, args.basis_clip_model, acc, norm))
+            print(f"  {label:<20}{acc:>9.4f}   ||d||={norm:.3f}")
 
     apply_delta(targets, base_sd, {}, 0.0)
+
+    print(f"\n{'arm':<22}{'backbone':<12}{'top1':>9}{'||delta||_F':>14}")
+    print("-" * 57)
+    for arm, backbone, acc, norm in rows:
+        print(f"{arm:<22}{backbone:<12}{acc:>9.4f}{norm:>14.3f}")
+        results["arms"][arm] = {"backbone": backbone, "top1": acc, "delta_norm": norm}
+
+    # target_native rebuilds the checkpoint from its own cores, so it must land
+    # on target_finetuned; a gap means the bases do not belong to that run.
+    native_acc = results["arms"].get("target_native", {}).get("top1")
+    tuned_acc = results["arms"].get("target_finetuned", {}).get("top1")
+    if native_acc is not None and tuned_acc is not None:
+        gap = abs(native_acc - tuned_acc)
+        print(f"\nconsistency: |target_native - target_finetuned| = {gap:.4f}"
+              + ("" if gap < 5e-3 else "   <-- LARGE: the bases likely come from a different run"))
+        results["native_vs_finetuned_gap"] = gap
+
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
