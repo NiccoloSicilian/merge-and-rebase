@@ -372,7 +372,19 @@ def accumulate_grams(
             else:
                 model(batch[0].to(device, non_blocking=True))
 
-        resolved, unresolved = input_modules(model, matrices, probe=_probe)
+        # A shuffling DataLoader draws a fresh base seed from the global RNG on
+        # every iter() call, so probing with one would hand the real iterator a
+        # different permutation and silently change which batches the statistics
+        # are built from -- enough, measurably, to move the basis further than
+        # the choice of statistic does. Restore the stream the probe consumed.
+        rng_state = torch.get_rng_state()
+        cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        try:
+            resolved, unresolved = input_modules(model, matrices, probe=_probe)
+        finally:
+            torch.set_rng_state(rng_state)
+            if cuda_state is not None:
+                torch.cuda.set_rng_state_all(cuda_state)
         activation_names = set(resolved)
         if unresolved and log is not None:
             log(
