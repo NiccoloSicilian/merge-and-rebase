@@ -1,0 +1,282 @@
+"""Does a subspace core carry task content independently of the basis it was fitted in?
+
+The method writes each expert's update as ``Delta = U C V^T``: ``U`` and ``V`` are frozen bases read
+off gradient statistics at theta_0, and ``C`` is the only thing training touches. That split invites
+a question the method itself does not answer -- is ``C`` the *task*, expressed in whatever
+coordinates the basis happens to provide, or is it only meaningful against the exact ``U``/``V`` it
+was fitted against?
+
+ViT-B/32 and ViT-B/16 make the question answerable. They share width (768) and depth (12) and differ
+only in patch size, so every transformer matrix has identical shape in both and a ``k x k`` core
+transplants without reshaping. This script takes ``U``/``V`` from a B/32 run and ``C`` from a B/16
+run on the same task, builds ``theta_0^{B/32} + U C_{B/16} V^T``, and evaluates it.
+
+Four arms, because the transplant number means nothing alone:
+
+  zero_shot   theta_0, the floor
+  native      B/32's own C, the expert -- the ceiling this is measured against
+  transplant  B/16's C in B/32's basis, the question
+  random      a Gaussian C matched to the transplant's Frobenius norm per matrix
+
+The last one is the control that decides the result. If ``transplant`` beats ``random`` the core
+carries transferable task content; if they land together, the subspace is simply a place where
+perturbations of that size do no harm, and the transplant proved nothing.
+
+Example::
+
+    python slurm/core_transplant.py --task GTSRB \\
+      --basis-root  src/checkpoints/subspace_vitb32_8vision_k128_ref300 \\
+      --core-root   src/checkpoints/subspace_vitb16_8vision_k128_ref300 \\
+      --core-clip-model ViT-B-16 \\
+      --out artifacts/transplant_GTSRB.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from merge_and_rebase.data.templates import get_templates
+from merge_and_rebase.data.vision_loaders import build_vision_loaders, load_hf_splits
+from merge_and_rebase.eval.datasets.vision8_14_20 import _vision_spec
+from merge_and_rebase.finetune._vision_runtime import build_image_encoder
+from merge_and_rebase.models import OpenClipBuildConfig
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--task", required=True)
+    p.add_argument("--basis-root", required=True, help="run that supplies U and V (and theta_0's backbone)")
+    p.add_argument("--core-root", required=True, help="run that supplies C")
+    p.add_argument("--basis-clip-model", default="ViT-B-32")
+    p.add_argument("--core-clip-model", default="ViT-B-16")
+    p.add_argument("--clip-pretrained", default="openai")
+    p.add_argument("--stem", default="subspace_last_ep.pt")
+    p.add_argument("--alphas", default="1.0", help="comma-separated scales applied to the transplanted delta")
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--num-workers", type=int, default=6)
+    p.add_argument("--val-fraction", type=float, default=0.1)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--head-cache", default="src/checkpoints/zs_text_cache")
+    p.add_argument("--matmul-precision", default="high", choices=["highest", "high", "medium"])
+    p.add_argument("--out", default=None)
+    return p.parse_args()
+
+
+def find_checkpoint(root: Path, stem: str, task: str, clip_model: str, pretrained: str) -> Path:
+    canonical = root / clip_model / pretrained / task / stem
+    if canonical.exists():
+        return canonical
+    matches = sorted(c for c in root.rglob(stem) if task in c.parts)
+    if len(matches) == 1:
+        return matches[0]
+    available = sorted(str(c.relative_to(root)) for c in root.rglob("*.pt"))
+    raise FileNotFoundError(
+        f"no checkpoint for {task} under {root}; tried {canonical}. "
+        f"The root holds {len(available)} .pt files" + (f", e.g. {available[:6]}" if available else "")
+    )
+
+
+def load_payload(path: Path) -> tuple[dict[str, torch.Tensor], dict[str, Any] | None]:
+    blob = torch.load(path, map_location="cpu", weights_only=False)
+    state = blob.get("state_dict", blob) if isinstance(blob, dict) else blob
+    if not isinstance(state, dict):
+        raise ValueError(f"{path} holds no state_dict")
+    return state, (blob.get("subspace_parameterization") if isinstance(blob, dict) else None)
+
+
+def bases_from_cache(root: Path, task: str, k_hint: str = "*") -> dict[str, dict[str, torch.Tensor]]:
+    """``U``/``V`` as written by ``save_cached``, for a run that predates ``save_subspace_cores``."""
+
+    pattern = str(root / "subspace_bases" / f"subspace_{task}_k{k_hint}_*.pt")
+    matches = sorted(glob.glob(pattern))
+    if not matches:
+        raise FileNotFoundError(
+            f"no basis cache for {task} under {root / 'subspace_bases'}. Either the run used a "
+            f"different cache_dir, or re-run it with output.save_subspace_cores: true."
+        )
+    if len(matches) > 1:
+        raise FileNotFoundError(
+            f"{len(matches)} basis caches match {pattern}; they differ in k, delta or seed. "
+            f"Pass the one you mean by narrowing --basis-root. Found: {[Path(m).name for m in matches]}"
+        )
+    blob = torch.load(matches[0], map_location="cpu", weights_only=False)
+    print(f"bases from cache: {Path(matches[0]).name}")
+    return blob["bases"]
+
+
+def resolve_bases(
+    root: Path, task: str, payload: dict[str, Any] | None
+) -> dict[str, dict[str, torch.Tensor | None]]:
+    """Prefer the checkpoint's own bases; fall back to the cache the run wrote."""
+
+    if payload is not None:
+        print("bases from the checkpoint's subspace_parameterization")
+        return {
+            name: {"basis": payload["input_bases"][name],
+                   "output_basis": payload["output_bases"].get(name)}
+            for name in payload["input_bases"]
+        }
+    return bases_from_cache(root, task)
+
+
+def cores_from(payload: dict[str, Any] | None, path: Path) -> dict[str, torch.Tensor]:
+    if payload is None:
+        raise ValueError(
+            f"{path} carries no subspace_parameterization. Re-run that arm with "
+            f"output.save_subspace_cores: true -- C cannot be recovered without its own bases."
+        )
+    return payload["cores"]
+
+
+def native_cores(
+    state: dict[str, torch.Tensor],
+    base_sd: dict[str, torch.Tensor],
+    bases: dict[str, dict[str, torch.Tensor | None]],
+) -> dict[str, torch.Tensor]:
+    """``C = U^T Delta V``, exact because the bases are orthonormal."""
+
+    out = {}
+    for name, entry in bases.items():
+        if name not in state or name not in base_sd:
+            continue
+        delta = state[name].float() - base_sd[name].float()
+        V = entry["basis"].float()
+        U = entry["output_basis"]
+        out[name] = (U.float().T @ delta @ V) if U is not None else (delta @ V)
+    return out
+
+
+def delta_from(
+    cores: dict[str, torch.Tensor], bases: dict[str, dict[str, torch.Tensor | None]]
+) -> tuple[dict[str, torch.Tensor], list[str]]:
+    """``U C V^T`` where the shapes agree, and the names where they do not."""
+
+    deltas, skipped = {}, []
+    for name, entry in bases.items():
+        core = cores.get(name)
+        if core is None:
+            skipped.append(f"{name} (no core)")
+            continue
+        V = entry["basis"].float()
+        U = entry["output_basis"]
+        U = None if U is None else U.float()
+        expected = (U.shape[1] if U is not None else V.shape[1], V.shape[1])
+        if tuple(core.shape) != expected:
+            # The honest failure: B/32's positional_embedding is 50x768 and
+            # B/16's is 197x768, so rank_for clamps them to different k.
+            skipped.append(f"{name} (core {tuple(core.shape)} vs basis {expected})")
+            continue
+        deltas[name] = (U @ core.float() @ V.T) if U is not None else (core.float() @ V.T)
+    return deltas, skipped
+
+
+@torch.no_grad()
+def apply_delta(
+    targets: dict[str, torch.Tensor],
+    base_sd: dict[str, torch.Tensor],
+    deltas: dict[str, torch.Tensor],
+    scale: float,
+) -> None:
+    for name, target in targets.items():
+        base = base_sd.get(name)
+        if base is None:
+            continue
+        target.copy_(base)
+        if scale != 0.0 and name in deltas:
+            target.add_(deltas[name].to(target.device, target.dtype), alpha=scale)
+
+
+def main() -> None:
+    args = parse_args()
+    device = torch.device(args.device)
+    torch.set_float32_matmul_precision(args.matmul_precision)
+
+    cfg = OpenClipBuildConfig(
+        loader="openclip", model_name=args.basis_clip_model, pretrained=args.clip_pretrained,
+        device=str(args.device), dtype="fp32", prompt_templates=get_templates(args.task),
+    )
+    model = build_image_encoder(build_cfg=cfg, device=device)
+    base_sd = {k: v.detach().clone().to(device) for k, v in model.state_dict().items()}
+    targets = {**dict(model.named_parameters()), **dict(model.named_buffers())}
+
+    hf_path, hf_config, split_map = _vision_spec(args.task)
+    splits = load_hf_splits(hf_path, config=hf_config, requested_splits=list(set(split_map.values())))
+    loaders = build_vision_loaders(
+        splits, hf_path, preprocess=model.clip_model.preprocess, ft_epochs=1, split_map=split_map,
+        batch_size=args.batch_size, num_workers=args.num_workers,
+        val_fraction=args.val_fraction, seed=args.seed, shuffle_train=False,
+    )
+    model.clip_model.build_zeroshot_text_features(
+        list(loaders.classnames), cfg, cache_dir=args.head_cache, cache_tag=f"zs_{args.task}"
+    )
+    print(f"{args.task}: {loaders.sizes['test']} test images, {len(loaders.classnames)} classes")
+
+    basis_root, core_root = Path(args.basis_root), Path(args.core_root)
+    basis_ckpt = find_checkpoint(basis_root, args.stem, args.task, args.basis_clip_model, args.clip_pretrained)
+    core_ckpt = find_checkpoint(core_root, args.stem, args.task, args.core_clip_model, args.clip_pretrained)
+    basis_state, basis_payload = load_payload(basis_ckpt)
+    _core_state, core_payload = load_payload(core_ckpt)
+
+    bases = resolve_bases(basis_root, args.task, basis_payload)
+    foreign = cores_from(core_payload, core_ckpt)
+    own = native_cores(basis_state, {k: v.cpu() for k, v in base_sd.items()}, bases)
+    print(f"{len(bases)} bases | {len(own)} native cores | {len(foreign)} foreign cores")
+
+    transplant, skipped = delta_from(foreign, bases)
+    native, _ = delta_from(own, bases)
+    if skipped:
+        print(f"skipped {len(skipped)}: {'; '.join(skipped[:4])}{'...' if len(skipped) > 4 else ''}")
+    print(f"transplanted {len(transplant)} matrices")
+
+    # A Gaussian core matched per matrix to the transplant's Frobenius norm:
+    # the same amount of movement, in the same subspace, carrying no task.
+    generator = torch.Generator().manual_seed(args.seed)
+    matched = {
+        name: (lambda c: c * (foreign[name].float().norm() / c.norm().clamp_min(1e-12)))(
+            torch.randn(foreign[name].shape, generator=generator)
+        )
+        for name in transplant
+    }
+    random_delta, _ = delta_from(matched, bases)
+
+    arms: dict[str, dict[str, torch.Tensor]] = {
+        "zero_shot": {},
+        "native": native,
+        "transplant": transplant,
+        "random": random_delta,
+    }
+    alphas = [float(a) for a in args.alphas.split(",")]
+    results: dict[str, Any] = {
+        "task": args.task, "config": vars(args),
+        "transplanted_matrices": len(transplant), "skipped": skipped, "arms": {},
+    }
+
+    print(f"\n{'arm':<14}{'alpha':>7}{'top1':>9}   ||delta||_F")
+    print("-" * 48)
+    for arm, deltas in arms.items():
+        for alpha in ([1.0] if arm == "zero_shot" else alphas):
+            apply_delta(targets, base_sd, deltas, alpha)
+            acc = float(model.top1(loaders.test, str(device)))
+            norm = float(sum(d.double().pow(2).sum() for d in deltas.values()) ** 0.5) * abs(alpha)
+            results["arms"].setdefault(arm, {})[f"{alpha:g}"] = {"top1": acc, "delta_norm": norm}
+            print(f"{arm:<14}{alpha:>7.2f}{acc:>9.4f}   {norm:>10.3f}")
+            if arm == "zero_shot":
+                break
+
+    apply_delta(targets, base_sd, {}, 0.0)
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(results, indent=2))
+        print(f"\nwrote {out}")
+
+
+if __name__ == "__main__":
+    main()
