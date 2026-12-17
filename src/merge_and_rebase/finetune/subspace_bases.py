@@ -282,6 +282,7 @@ def accumulate_grams(
     micro_batches: int = 1,
     need_outputs: bool = True,
     input_statistic: str = "gradient",
+    output_statistic: str = "gradient",
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], int]:
     """``E[G^T G]`` and ``E[G G^T]`` over ``batches`` aggregated-batch gradients.
 
@@ -349,16 +350,17 @@ def accumulate_grams(
         else {}
     )
     statistic = str(input_statistic).strip().lower()
-    if statistic not in {"gradient", "activation"}:
-        raise ValueError(
-            f"input_statistic must be 'gradient' or 'activation', got {input_statistic!r}"
-        )
+    out_statistic = str(output_statistic).strip().lower()
+    for label, value in (("input_statistic", statistic), ("output_statistic", out_statistic)):
+        if value not in {"gradient", "activation"}:
+            raise ValueError(f"{label} must be 'gradient' or 'activation', got {value!r}")
+    hook_sides = statistic == "activation" or (need_outputs and out_statistic == "activation")
 
     # Which names the input Gram comes from the activations for, and which keep
     # the gradient form. Empty in the default mode, so nothing below changes.
     activation_names: set[str] = set()
     handles: list[Any] = []
-    if statistic == "activation":
+    if hook_sides:
         # One probe forward settles which modules actually receive the width
         # their weight consumes; a name match alone would hand the root module
         # the tensors it merely holds.
@@ -388,11 +390,13 @@ def accumulate_grams(
         activation_names = set(resolved)
         if unresolved and log is not None:
             log(
-                f"activation input statistic: {len(resolved)} matrices hooked, "
+                f"activation statistic (in={statistic}, out={out_statistic}): "
+                f"{len(resolved)} matrices hooked, "
                 f"{len(unresolved)} have no input module and keep the gradient Gram "
                 f"({', '.join(unresolved[:3])}{'...' if len(unresolved) > 3 else ''})"
             )
         widths = {name: param.shape[1] for name, param in matrices}
+        weights = {name: param for name, param in matrices}
 
         def _make_hook(name: str):
             def hook(_module, args):
@@ -408,7 +412,18 @@ def accumulate_grams(
                     )
                 with torch.no_grad():
                     flat = activations.detach().reshape(-1, activations.shape[-1]).float()
-                    inputs[name] += flat.T @ flat
+                    if statistic == "activation":
+                        inputs[name] += flat.T @ flat
+                    if need_outputs and out_statistic == "activation":
+                        # E[y y^T] with y = W_0 x, computed rather than hooked:
+                        # in_proj's output is internal to the attention module
+                        # and never reaches its boundary, while x is available
+                        # for every matrix. Note E[y y^T] = W E[x x^T] W^T
+                        # exactly, so this side carries nothing the input side
+                        # and W_0 do not already determine -- it drops the
+                        # gradient information rather than adding to it.
+                        projected = flat @ weights[name].detach().float().T
+                        outputs[name] += projected.T @ projected
             return hook
 
         for name, module in resolved.items():
@@ -450,9 +465,9 @@ def accumulate_grams(
                 if param.grad is None:
                     continue
                 gradient = param.grad.float()
-                if name not in activation_names:
+                if not (statistic == "activation" and name in activation_names):
                     inputs[name] += gradient.T @ gradient
-                if need_outputs:
+                if need_outputs and not (out_statistic == "activation" and name in activation_names):
                     outputs[name] += gradient @ gradient.T
         seen += 1
         if log is not None and (index + 1) % 10 == 0:
@@ -474,10 +489,12 @@ def accumulate_grams(
         # invariant to the numerator's scale and the ridge is relative to the
         # denominator's own trace -- but the reported diagnostics are easier to
         # read when both sides are per-batch means.
-        divisor = max(seen, 1) * (micro if name in activation_names else 1)
-        inputs[name] /= divisor
+        hooked = name in activation_names
+        in_micro = micro if (hooked and statistic == "activation") else 1
+        out_micro = micro if (hooked and out_statistic == "activation") else 1
+        inputs[name] /= max(seen, 1) * in_micro
         if need_outputs:
-            outputs[name] /= max(seen, 1)
+            outputs[name] /= max(seen, 1) * out_micro
     return inputs, outputs, seen
 
 
@@ -614,6 +631,7 @@ def cache_key(
     batches: int,
     no_task: bool = False,
     input_statistic: str = "gradient",
+    output_statistic: str = "gradient",
     reference_datasets: Sequence[str],
     seed: int,
     gram_batch_size: int = 0,
@@ -640,6 +658,8 @@ def cache_key(
         knobs["no_task"] = True
     if input_statistic != "gradient":
         knobs["input_statistic"] = input_statistic
+    if output_statistic != "gradient":
+        knobs["output_statistic"] = output_statistic
     if gram_batch_size:
         knobs["gram_batch_size"] = gram_batch_size
     if head_warmup_steps:
@@ -659,6 +679,8 @@ def cache_key(
         parts.append("notask")
     if input_statistic != "gradient":
         parts.append("act")
+    if output_statistic != "gradient":
+        parts.append("actout")
     return "subspace_" + "_".join(parts) + f"_{digest}.pt"
 
 

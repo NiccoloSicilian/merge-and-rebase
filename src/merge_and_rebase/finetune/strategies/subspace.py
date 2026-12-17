@@ -90,6 +90,14 @@ _DEFAULTS: dict[str, Any] = {
     # layer reads, which is K-FAC's A factor in its standard form. The output
     # side stays E[G G^T] either way.
     "input_statistic": "gradient",
+    # The output-side Gram. "gradient" is E[G G^T], K-FAC's S factor and the
+    # method as published. "activation" is E[y y^T] with y = W_0 x, which makes
+    # the whole criterion forward-only and label-free -- but E[y y^T] equals
+    # W E[x x^T] W^T exactly, so paired with input_statistic="activation" it
+    # carries no information the input side and W_0 do not already determine.
+    # Worth running to find out whether the gradient signal is load-bearing,
+    # not because the criterion is better motivated.
+    "output_statistic": "gradient",
     # C = diag(c) instead of a free k x k core: the delta becomes
     # sum_i c_i u_i v_i^T, k parameters per matrix instead of k^2. Only
     # meaningful two-sided, since it pairs the i-th output direction with the
@@ -253,6 +261,7 @@ class SubspaceFinetune:
             "subspace_one_sided": bool(settings["one_sided"]),
             "subspace_no_reference": bool(settings["no_reference"]),
             "subspace_input_statistic": str(settings["input_statistic"]),
+            "subspace_output_statistic": str(settings["output_statistic"]),
             "subspace_non_matrices": len(extra),
         }
         return opt, scheduler, info
@@ -290,12 +299,13 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
     settings["random_bases"] = bool(settings["random_bases"])
     settings["reference_only"] = bool(settings["reference_only"])
     settings["no_task"] = bool(settings["no_task"])
-    settings["input_statistic"] = str(settings["input_statistic"]).strip().lower()
-    if settings["input_statistic"] not in {"gradient", "activation"}:
-        raise ValueError(
-            "strategy.params.subspace.input_statistic must be 'gradient' or 'activation', "
-            f"got {settings['input_statistic']!r}"
-        )
+    for key in ("input_statistic", "output_statistic"):
+        settings[key] = str(settings[key]).strip().lower()
+        if settings[key] not in {"gradient", "activation"}:
+            raise ValueError(
+                f"strategy.params.subspace.{key} must be 'gradient' or 'activation', "
+                f"got {settings[key]!r}"
+            )
     settings["diagonal_core"] = bool(settings["diagonal_core"])
     settings["rebuild"] = bool(settings["rebuild"])
     settings["save_spectrum"] = bool(settings["save_spectrum"])
@@ -478,6 +488,7 @@ def _bases(
         no_reference=settings["no_reference"],
         no_task=settings["no_task"],
         input_statistic=settings["input_statistic"],
+        output_statistic=settings["output_statistic"],
         batches=settings["batches"],
         reference_datasets=settings["reference_datasets"],
         seed=seed,
@@ -563,6 +574,7 @@ def _bases(
             device=device,
             log=log,
             input_statistic=settings["input_statistic"],
+            output_statistic=settings["output_statistic"],
         )
     dead = [] if (settings["reference_only"] or settings["no_task"]) else [
         name for name, _ in matrices if float(torch.diagonal(task_inputs[name]).sum()) <= 0
@@ -624,6 +636,7 @@ def _bases(
                 generator=generator,
                 log=log,
                 input_statistic=settings["input_statistic"],
+                output_statistic=settings["output_statistic"],
             )
             for name, _ in matrices:
                 reference_inputs[name] += partial_inputs[name]
