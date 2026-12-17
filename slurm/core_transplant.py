@@ -44,6 +44,7 @@ import torch
 from merge_and_rebase.data.templates import get_templates
 from merge_and_rebase.data.vision_loaders import build_vision_loaders, load_hf_splits
 from merge_and_rebase.eval.datasets.vision8_14_20 import _vision_spec
+from merge_and_rebase.finetune import subspace_bases as sb
 from merge_and_rebase.finetune._vision_runtime import build_image_encoder
 from merge_and_rebase.models import OpenClipBuildConfig
 
@@ -71,6 +72,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--head-cache", default="src/checkpoints/zs_text_cache")
     p.add_argument("--matmul-precision", default="high", choices=["highest", "high", "medium"])
+    p.add_argument("--align", default="both", choices=["basis", "activation", "both"],
+                   help="fit the rotations on the bases, on the core activations, or report both")
+    p.add_argument("--align-samples", type=int, default=512,
+                   help="images used to fit the activation alignment (CLS row only)")
     p.add_argument("--out", default=None)
     return p.parse_args()
 
@@ -201,10 +206,122 @@ def procrustes(target: torch.Tensor, source: torch.Tensor) -> tuple[torch.Tensor
     overlap = (target.double().T @ source.double())
     W, S, Zh = torch.linalg.svd(overlap, full_matrices=False)
     Q = (W @ Zh).float()
-    # ||target Q - source||_F^2 = 2k - 2*sum(S), both bases being orthonormal.
-    k = target.shape[1]
-    residual = float((2 * k - 2 * float(S.sum())) ** 0.5)
+    # ||A Q - B||_F^2 = ||A||^2 + ||B||^2 - 2 sum(S), for any A and B. The
+    # orthonormal case collapses it to 2k - 2 sum(S), but activation matrices
+    # are not orthonormal and that shortcut goes negative under the root.
+    squared = (
+        float(target.double().pow(2).sum())
+        + float(source.double().pow(2).sum())
+        - 2.0 * float(S.sum())
+    )
+    residual = float(max(squared, 0.0) ** 0.5)
+    # A principal cosine only when the inputs are orthonormal bases; for
+    # activations it is just the mean singular value of the cross-product.
     return Q, float(S.mean()), residual
+
+
+@torch.no_grad()
+def core_activations(
+    model: Any,
+    bases: dict[str, dict[str, torch.Tensor | None]],
+    base_sd: dict[str, torch.Tensor],
+    images: torch.Tensor,
+    device: torch.device,
+    batch_size: int,
+) -> dict[str, dict[str, torch.Tensor]]:
+    """What the data looks like in core coordinates: ``H V`` and ``H W_0^T U``.
+
+    With ``Delta = U C V^T`` acting on a column ``x``, the core reads ``V^T x`` and writes
+    ``C V^T x``; stacked as rows that is ``H V`` in and ``H V C^T`` out. Aligning on these rather
+    than on the bases themselves asks which target direction *behaves* like source direction ``j``
+    on the same inputs, instead of which one points the same way in ambient space -- and the bases
+    are only defined up to a rotation, so the second question is partly about the eigensolver.
+
+    The output side is computed as ``H W_0^T`` rather than hooked: ``in_proj``'s 2304-wide output is
+    internal to the attention module and never appears at its boundary, while ``H`` is available for
+    every matrix. Only the CLS row is kept, because B/16 and B/32 carry 197 and 50 tokens per image
+    and nothing else puts the two models' rows in correspondence.
+    """
+
+    modules, _ = sb.input_modules(
+        model, [(n, torch.empty(base_sd[n].shape)) for n in bases if n in base_sd],
+        probe=lambda: model(images[:2].to(device)),
+    )
+    captured: dict[str, list[torch.Tensor]] = {name: [] for name in modules}
+    handles = []
+
+    def make(name: str):
+        def hook(_module, args):
+            if not args or not isinstance(args[0], torch.Tensor):
+                return
+            activations = args[0].detach()
+            if activations.dim() == 3:
+                activations = activations[:, 0, :]        # CLS
+            captured[name].append(activations.reshape(-1, activations.shape[-1]).float().cpu())
+        return hook
+
+    for name, module in modules.items():
+        handles.append(module.register_forward_pre_hook(make(name)))
+    try:
+        for start in range(0, images.shape[0], batch_size):
+            model(images[start:start + batch_size].to(device, non_blocking=True))
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    out: dict[str, dict[str, torch.Tensor]] = {}
+    for name, chunks in captured.items():
+        if not chunks:
+            continue
+        H = torch.cat(chunks)
+        V = bases[name]["basis"].float().cpu()
+        U = bases[name].get("output_basis")
+        entry = {"in": H @ V}
+        if U is not None:
+            # Y = H W_0^T, the layer's own output, then into the output core basis.
+            entry["out"] = (H @ base_sd[name].float().cpu().T) @ U.float().cpu()
+        out[name] = entry
+    return out
+
+
+def canonical_correlations(X: torch.Tensor, Y: torch.Tensor) -> float:
+    """Mean canonical correlation: what *any* linear map could relate, bounding orthogonal Q."""
+
+    Xc, Yc = X.double() - X.double().mean(0), Y.double() - Y.double().mean(0)
+    Qx = torch.linalg.qr(Xc)[0]
+    Qy = torch.linalg.qr(Yc)[0]
+    return float(torch.linalg.svdvals(Qx.T @ Qy).clamp(0, 1).mean())
+
+
+def align_cores_by_activation(
+    cores: dict[str, torch.Tensor],
+    source_acts: dict[str, dict[str, torch.Tensor]],
+    target_acts: dict[str, dict[str, torch.Tensor]],
+) -> tuple[dict[str, torch.Tensor], dict[str, dict[str, float]]]:
+    """``C' = Q_u C Q_v^T`` with the rotations fitted on core activations, not on the bases."""
+
+    aligned: dict[str, torch.Tensor] = {}
+    report: dict[str, dict[str, float]] = {}
+    for name, core in cores.items():
+        src, dst = source_acts.get(name), target_acts.get(name)
+        if src is None or dst is None:
+            continue
+        Q_v, _, _ = procrustes(dst["in"], src["in"])
+        entry = {
+            "residual_in": float((dst["in"] @ Q_v - src["in"]).norm() / src["in"].norm().clamp_min(1e-12)),
+            "cca_in": canonical_correlations(dst["in"], src["in"]),
+        }
+        if "out" in src and "out" in dst:
+            Q_u, _, _ = procrustes(dst["out"], src["out"])
+            entry["residual_out"] = float(
+                (dst["out"] @ Q_u - src["out"]).norm() / src["out"].norm().clamp_min(1e-12)
+            )
+            entry["cca_out"] = canonical_correlations(dst["out"], src["out"])
+            aligned[name] = Q_u @ core.float() @ Q_v.T
+        else:
+            aligned[name] = core.float() @ Q_v.T
+        report[name] = entry
+    return aligned, report
 
 
 def align_cores(
@@ -323,6 +440,27 @@ def main() -> None:
                          for k in state if k in base_sd) ** 0.5) if state else 0.0
         rows.append((arm, args.core_clip_model, acc, norm))
         print(f"  {arm:<20}{acc:>9.4f}")
+
+    source_acts = None
+    shared_images = None
+    if args.align in ("activation", "both"):
+        # One fixed set of images, held so the target sees exactly the same ones.
+        # Both backbones preprocess to 224x224, so a single tensor serves both.
+        collected, total = [], 0
+        for batch in loaders.test:
+            collected.append(batch[0])
+            total += batch[0].shape[0]
+            if total >= args.align_samples:
+                break
+        shared_images = torch.cat(collected)[:args.align_samples]
+        apply_state(targets, base_sd, {})      # theta_0: the bases were derived there
+        source_bases_early = resolve_bases(core_root, args.task, core_payload)
+        source_acts = core_activations(
+            model, source_bases_early, base_sd, shared_images, device, args.batch_size
+        )
+        print(f"  source core activations on {shared_images.shape[0]} images, "
+              f"{len(source_acts)} matrices")
+
     del model, loaders, base_sd, targets
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -339,6 +477,29 @@ def main() -> None:
     print(f"{len(bases)} bases | {len(own)} native cores | {len(foreign)} foreign cores")
 
     native, _ = delta_from(own, bases)
+
+    act_aligned: dict[str, torch.Tensor] = {}
+    if source_acts is not None:
+        apply_state(targets, base_sd, {})
+        target_acts = core_activations(
+            model, bases, base_sd, shared_images, device, args.batch_size
+        )
+        act_cores, act_report = align_cores_by_activation(foreign, source_acts, target_acts)
+        act_aligned, _ = delta_from(act_cores, bases)
+        if act_report:
+            def mean(key: str) -> float:
+                values = [v[key] for v in act_report.values() if key in v]
+                return sum(values) / max(len(values), 1)
+
+            print(f"activation alignment over {len(act_report)} matrices: "
+                  f"residual in={mean('residual_in'):.4f} out={mean('residual_out'):.4f} | "
+                  f"mean CCA in={mean('cca_in'):.4f} out={mean('cca_out'):.4f}")
+            results["activation_alignment"] = {
+                "matrices": len(act_report), "samples": int(shared_images.shape[0]),
+                "mean_residual_in": mean("residual_in"), "mean_residual_out": mean("residual_out"),
+                "mean_cca_in": mean("cca_in"), "mean_cca_out": mean("cca_out"),
+                "per_matrix": act_report,
+            }
 
     aligned_cores, alignment = align_cores(foreign, source_bases, bases)
     aligned, skipped = delta_from(aligned_cores, bases)
@@ -382,8 +543,13 @@ def main() -> None:
     print(f"  {'target_finetuned':<20}{rows[-1][2]:>9.4f}")
 
     alphas = sorted({float(a) for a in args.alphas.split(",")})
-    sweep_arms = (("target_native", native), ("target_transplant", aligned),
-                  ("target_random", random_delta))
+    sweep_arms = [("target_native", native)]
+    if args.align in ("basis", "both"):
+        sweep_arms.append(("target_transplant_basis", aligned))
+    if args.align in ("activation", "both") and act_aligned:
+        sweep_arms.append(("target_transplant_act", act_aligned))
+    sweep_arms.append(("target_random", random_delta))
+    sweep_arms = tuple(sweep_arms)
     sweeps: dict[str, dict[float, float]] = {}
     for arm, deltas in sweep_arms:
         base_norm = float(sum(d.double().pow(2).sum() for d in deltas.values()) ** 0.5)
