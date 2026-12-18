@@ -632,6 +632,7 @@ def cache_key(
     no_task: bool = False,
     input_statistic: str = "gradient",
     output_statistic: str = "gradient",
+    reference_objective: str = "probe",
     reference_datasets: Sequence[str],
     seed: int,
     gram_batch_size: int = 0,
@@ -660,6 +661,8 @@ def cache_key(
         knobs["input_statistic"] = input_statistic
     if output_statistic != "gradient":
         knobs["output_statistic"] = output_statistic
+    if reference_objective != "probe":
+        knobs["reference_objective"] = reference_objective
     if gram_batch_size:
         knobs["gram_batch_size"] = gram_batch_size
     if head_warmup_steps:
@@ -681,6 +684,8 @@ def cache_key(
         parts.append("act")
     if output_statistic != "gradient":
         parts.append("actout")
+    if reference_objective != "probe":
+        parts.append("reflbl")
     return "subspace_" + "_".join(parts) + f"_{digest}.pt"
 
 

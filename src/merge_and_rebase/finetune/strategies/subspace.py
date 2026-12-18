@@ -28,8 +28,8 @@ Configuration, under ``strategy.params.subspace``:
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
 import zlib
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +98,15 @@ _DEFAULTS: dict[str, Any] = {
     # Worth running to find out whether the gradient signal is load-bearing,
     # not because the criterion is better motivated.
     "output_statistic": "gradient",
+    # What the reference gradients differentiate. "probe" is the method as
+    # published: r^T f(x) for a random r, which estimates the output Jacobian
+    # and needs no labels, so any image set can serve as the reference.
+    # "labels" uses the reference set's own cross entropy instead, which makes
+    # the numerator and the denominator the same kind of object -- both are
+    # task gradients, differing only in which task -- at the cost of tying
+    # "generic" to one specific labelled problem rather than to the model's
+    # whole output.
+    "reference_objective": "probe",
     # C = diag(c) instead of a free k x k core: the delta becomes
     # sum_i c_i u_i v_i^T, k parameters per matrix instead of k^2. Only
     # meaningful two-sided, since it pairs the i-th output direction with the
@@ -262,6 +271,7 @@ class SubspaceFinetune:
             "subspace_no_reference": bool(settings["no_reference"]),
             "subspace_input_statistic": str(settings["input_statistic"]),
             "subspace_output_statistic": str(settings["output_statistic"]),
+            "subspace_reference_objective": str(settings["reference_objective"]),
             "subspace_non_matrices": len(extra),
         }
         return opt, scheduler, info
@@ -299,6 +309,12 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
     settings["random_bases"] = bool(settings["random_bases"])
     settings["reference_only"] = bool(settings["reference_only"])
     settings["no_task"] = bool(settings["no_task"])
+    settings["reference_objective"] = str(settings["reference_objective"]).strip().lower()
+    if settings["reference_objective"] not in {"probe", "labels"}:
+        raise ValueError(
+            "strategy.params.subspace.reference_objective must be 'probe' or 'labels', "
+            f"got {settings['reference_objective']!r}"
+        )
     for key in ("input_statistic", "output_statistic"):
         settings[key] = str(settings[key]).strip().lower()
         if settings[key] not in {"gradient", "activation"}:
@@ -374,6 +390,7 @@ _LABEL_COLUMNS = ("label", "cls", "class", "fine_label", "coarse_label")
 
 def _reference_loader(
     *,
+    with_classnames: bool = False,
     reference: str,
     model: nn.Module,
     build_cfg: Any,
@@ -445,10 +462,10 @@ def _reference_loader(
         seed=seed,
         image_key=image_key,
         label_key=label_key,
-        classnames_override=("generic",),
+        classnames_override=None if with_classnames else ("generic",),
         strict_classnames=False,
     )
-    return loaders.train
+    return loaders if with_classnames else loaders.train
 
 
 def _bases(
@@ -489,6 +506,7 @@ def _bases(
         no_task=settings["no_task"],
         input_statistic=settings["input_statistic"],
         output_statistic=settings["output_statistic"],
+        reference_objective=settings["reference_objective"],
         batches=settings["batches"],
         reference_datasets=settings["reference_datasets"],
         seed=seed,
@@ -610,9 +628,12 @@ def _bases(
                 "the subspace strategy needs build_cfg to construct its reference "
                 "loader; train_vision must pass build_cfg= into Strategy.configure()"
             )
+        labelled = settings["reference_objective"] == "labels"
         for index, reference in enumerate(settings["reference_datasets"]):
-            log(f"reference gradients on {reference}: {reference_batches} batches")
-            reference_loader = _reference_loader(
+            log(f"reference gradients on {reference}: {reference_batches} batches "
+                f"({'cross entropy on its own labels' if labelled else 'random output probe'})")
+            built = _reference_loader(
+                with_classnames=labelled,
                 reference=reference,
                 model=model,
                 build_cfg=build_cfg,
@@ -622,22 +643,49 @@ def _bases(
                 seed=seed,
                 log=log,
             )
+            reference_loader = built.train if labelled else built
+
+            saved_head = saved_fingerprint = None
+            if labelled:
+                # Cross entropy needs a head over the reference's label space,
+                # and the model is carrying the task's. Swap, and put the task
+                # head back afterwards: everything downstream, the training
+                # itself included, expects it.
+                from merge_and_rebase.data.templates import get_templates
+
+                classifier = getattr(getattr(model, "module", model), "clip_model", None)
+                if classifier is None:
+                    raise RuntimeError(
+                        "reference_objective='labels' needs model.clip_model to build a head "
+                        "over the reference label space"
+                    )
+                saved_head = classifier._zs_text_features.detach().clone()
+                saved_fingerprint = classifier._zs_text_fingerprint
+                reference_cfg = replace(build_cfg, prompt_templates=get_templates(reference))
+                log(f"reference head: {len(built.classnames)} classes from {reference}")
+                classifier.build_zeroshot_text_features(list(built.classnames), reference_cfg)
+
             generator = torch.Generator(device=device).manual_seed(seed + 1 + index)
             # The loader comes from the reference context, but the gradients are
             # taken through THIS model: a fresh classifier would give the right
             # images and the wrong parameters.
-            partial_inputs, partial_outputs, _ = sb.accumulate_grams(
-                model=model,
-                matrices=matrices,
-                loader=reference_loader,
-                batches=reference_batches,
-                kind="reference",
-                device=device,
-                generator=generator,
-                log=log,
-                input_statistic=settings["input_statistic"],
-                output_statistic=settings["output_statistic"],
-            )
+            try:
+                partial_inputs, partial_outputs, _ = sb.accumulate_grams(
+                    model=model,
+                    matrices=matrices,
+                    loader=reference_loader,
+                    batches=reference_batches,
+                    kind="task" if labelled else "reference",
+                    device=device,
+                    generator=generator,
+                    log=log,
+                    input_statistic=settings["input_statistic"],
+                    output_statistic=settings["output_statistic"],
+                )
+            finally:
+                if saved_head is not None:
+                    classifier._zs_text_features = saved_head
+                    classifier._zs_text_fingerprint = saved_fingerprint
             for name, _ in matrices:
                 reference_inputs[name] += partial_inputs[name]
                 reference_outputs[name] += partial_outputs[name]

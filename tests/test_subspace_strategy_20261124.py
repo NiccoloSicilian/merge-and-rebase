@@ -512,8 +512,17 @@ class ReferenceLoaderColumnTest(unittest.TestCase):
 
         source = inspect.getsource(subspace._reference_loader)
         # A placeholder override skips extraction; strict would raise on a
-        # mirror whose integer labels carry no ClassLabel feature.
-        self.assertIn('classnames_override=("generic",)', source)
+        # mirror whose integer labels carry no ClassLabel feature. The
+        # reference_objective="labels" arm does need real names, so the
+        # placeholder is now conditional -- but it must still be what the
+        # default path uses, which is the invariant worth guarding.
+        self.assertIn('("generic",)', source)
+        self.assertIn("strict_classnames=False", source)
+        signature = inspect.signature(subspace._reference_loader)
+        self.assertFalse(
+            signature.parameters["with_classnames"].default,
+            "the label-free path must stay the default",
+        )
         self.assertIn("strict_classnames=False", source)
 
     def test_it_does_not_use_the_regularizer_helper(self):
