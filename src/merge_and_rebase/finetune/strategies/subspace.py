@@ -89,6 +89,14 @@ _DEFAULTS: dict[str, Any] = {
     # weighting and uses E[x x^T] directly, the plain second moment of what the
     # layer reads, which is K-FAC's A factor in its standard form. The output
     # side stays E[G G^T] either way.
+    # "gradient" is the Gram of the *summed* batch gradient, which carries
+    # i != j cross terms that are not a covariance and contributes one
+    # effective sample per batch. "per_sample" and "per_token" are the exact
+    # second moments at those granularities, obtained from the same single
+    # backward because G_i = delta_i x_i^T is rank one:
+    #     G_i^T G_i = ||delta_i||^2 x_i x_i^T
+    # They cost nothing extra and give B or B*L effective samples instead of 1.
+    # "activation" drops the gradient weighting entirely for E[x x^T].
     "input_statistic": "gradient",
     # The output-side Gram. "gradient" is E[G G^T], K-FAC's S factor and the
     # method as published. "activation" is E[y y^T] with y = W_0 x, which makes
@@ -315,12 +323,13 @@ def _settings(strategy_cfg: dict | None) -> dict[str, Any]:
             "strategy.params.subspace.reference_objective must be 'probe' or 'labels', "
             f"got {settings['reference_objective']!r}"
         )
+    allowed_statistics = {"gradient", "activation", "per_sample", "per_token"}
     for key in ("input_statistic", "output_statistic"):
         settings[key] = str(settings[key]).strip().lower()
-        if settings[key] not in {"gradient", "activation"}:
+        if settings[key] not in allowed_statistics:
             raise ValueError(
-                f"strategy.params.subspace.{key} must be 'gradient' or 'activation', "
-                f"got {settings[key]!r}"
+                f"strategy.params.subspace.{key} must be one of "
+                f"{sorted(allowed_statistics)}, got {settings[key]!r}"
             )
     settings["diagonal_core"] = bool(settings["diagonal_core"])
     settings["rebuild"] = bool(settings["rebuild"])

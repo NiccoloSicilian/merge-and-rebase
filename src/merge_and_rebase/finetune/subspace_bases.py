@@ -349,17 +349,36 @@ def accumulate_grams(
         if need_outputs
         else {}
     )
+    ALLOWED = {"gradient", "activation", "per_sample", "per_token"}
     statistic = str(input_statistic).strip().lower()
     out_statistic = str(output_statistic).strip().lower()
     for label, value in (("input_statistic", statistic), ("output_statistic", out_statistic)):
-        if value not in {"gradient", "activation"}:
-            raise ValueError(f"{label} must be 'gradient' or 'activation', got {value!r}")
-    hook_sides = statistic == "activation" or (need_outputs and out_statistic == "activation")
+        if value not in ALLOWED:
+            raise ValueError(f"{label} must be one of {sorted(ALLOWED)}, got {value!r}")
+    # Which forms need the per-example delta as well as the input. The weight
+    # gradient of one example is rank one, G_i = delta_i x_i^T, so the exact
+    # per-example second moments follow from x and delta alone -- no per-sample
+    # gradient is ever materialised, and one backward still suffices:
+    #     G_i^T G_i = ||delta_i||^2 x_i x_i^T
+    #     G_i G_i^T = ||x_i||^2 delta_i delta_i^T
+    # The batch form the default uses is instead the Gram of the *summed*
+    # gradient, sum_{i,j} (delta_i . delta_j) x_i x_j^T, whose i != j terms are
+    # not a covariance of anything and which contributes one effective sample
+    # per batch rather than B or B*L.
+    GRAD_FORMS = {"per_sample", "per_token"}
+    needs_delta = statistic in GRAD_FORMS or (need_outputs and out_statistic in GRAD_FORMS)
+    hook_sides = (
+        statistic != "gradient" or (need_outputs and out_statistic != "gradient")
+    )
 
     # Which names the input Gram comes from the activations for, and which keep
     # the gradient form. Empty in the default mode, so nothing below changes.
     activation_names: set[str] = set()
     handles: list[Any] = []
+    # Bound before the branch, not inside it: the default path never enters
+    # the hook block and would otherwise find these unbound on the way out.
+    stashed: dict[str, torch.Tensor] = {}
+    delta_ok: set[str] = set()
     if hook_sides:
         # One probe forward settles which modules actually receive the width
         # their weight consumes; a name match alone would hand the root module
@@ -396,7 +415,12 @@ def accumulate_grams(
                 f"({', '.join(unresolved[:3])}{'...' if len(unresolved) > 3 else ''})"
             )
         widths = {name: param.shape[1] for name, param in matrices}
+        heights = {name: param.shape[0] for name, param in matrices}
         weights = {name: param for name, param in matrices}
+        # A matrix whose module boundary does not expose the delta its own
+        # output carries keeps the batch form. `in_proj_weight` is the case:
+        # the attention module's grad_output is the 768-wide attention result,
+        # not the 2304-wide qkv the weight produces.
 
         def _make_hook(name: str):
             def hook(_module, args):
@@ -412,6 +436,9 @@ def accumulate_grams(
                     )
                 with torch.no_grad():
                     flat = activations.detach().reshape(-1, activations.shape[-1]).float()
+                    if needs_delta:
+                        # Keep the shape: per_sample needs the example axis.
+                        stashed[name] = activations.detach().float()
                     if statistic == "activation":
                         inputs[name] += flat.T @ flat
                     if need_outputs and out_statistic == "activation":
@@ -426,8 +453,45 @@ def accumulate_grams(
                         outputs[name] += projected.T @ projected
             return hook
 
+        def _make_backward_hook(name: str):
+            def hook(_module, _grad_input, grad_output):
+                if not grad_output or not isinstance(grad_output[0], torch.Tensor):
+                    return
+                delta = grad_output[0]
+                activations = stashed.pop(name, None)
+                if activations is None or delta.shape[-1] != heights[name]:
+                    return
+                delta_ok.add(name)
+                with torch.no_grad():
+                    d = delta.detach().float()
+                    if statistic == "per_token" or out_statistic == "per_token":
+                        xf = activations.reshape(-1, activations.shape[-1])
+                        df = d.reshape(-1, d.shape[-1])
+                        if statistic == "per_token":
+                            inputs[name] += (xf * df.pow(2).sum(1, keepdim=True)).T @ xf
+                        if need_outputs and out_statistic == "per_token":
+                            outputs[name] += (df * xf.pow(2).sum(1, keepdim=True)).T @ df
+                    if statistic == "per_sample" or out_statistic == "per_sample":
+                        # sum_i x_i^T (d_i d_i^T) x_i, and its transpose-side
+                        # twin. Grouping by example keeps the within-example
+                        # token cross terms, which belong there: one example's
+                        # weight gradient really is the sum over its tokens.
+                        x3 = activations if activations.dim() == 3 else activations.unsqueeze(1)
+                        d3 = d if d.dim() == 3 else d.unsqueeze(1)
+                        if statistic == "per_sample":
+                            inputs[name] += torch.einsum(
+                                "bli,blm,bmj->ij", x3, d3 @ d3.transpose(1, 2), x3
+                            )
+                        if need_outputs and out_statistic == "per_sample":
+                            outputs[name] += torch.einsum(
+                                "bli,blm,bmj->ij", d3, x3 @ x3.transpose(1, 2), d3
+                            )
+            return hook
+
         for name, module in resolved.items():
             handles.append(module.register_forward_pre_hook(_make_hook(name)))
+            if needs_delta:
+                handles.append(module.register_full_backward_hook(_make_backward_hook(name)))
 
     was_training = model.training
     model.eval()
@@ -465,15 +529,29 @@ def accumulate_grams(
                 if param.grad is None:
                     continue
                 gradient = param.grad.float()
-                if not (statistic == "activation" and name in activation_names):
+                served_in = name in activation_names and (
+                    statistic == "activation" or (statistic in GRAD_FORMS and name in delta_ok)
+                )
+                served_out = name in activation_names and (
+                    out_statistic == "activation"
+                    or (out_statistic in GRAD_FORMS and name in delta_ok)
+                )
+                if not served_in:
                     inputs[name] += gradient.T @ gradient
-                if need_outputs and not (out_statistic == "activation" and name in activation_names):
+                if need_outputs and not served_out:
                     outputs[name] += gradient @ gradient.T
         seen += 1
         if log is not None and (index + 1) % 10 == 0:
             log(f"{kind} statistics: {index + 1}/{batches} batches")
+    if needs_delta and log is not None:
+        log(
+            f"per-sample statistics: {len(delta_ok)} of {len(activation_names)} hooked matrices "
+            f"exposed their own delta; the rest kept the batch Gram "
+            f"(in_proj's 2304-wide delta never reaches the attention module's boundary)"
+        )
     for handle in handles:
         handle.remove()
+    stashed.clear()
     model.zero_grad(set_to_none=True)
     model.train(was_training)
     # These forwards ran with gradients enabled, so the runtime feature cache now
@@ -489,9 +567,9 @@ def accumulate_grams(
         # invariant to the numerator's scale and the ridge is relative to the
         # denominator's own trace -- but the reported diagnostics are easier to
         # read when both sides are per-batch means.
-        hooked = name in activation_names
-        in_micro = micro if (hooked and statistic == "activation") else 1
-        out_micro = micro if (hooked and out_statistic == "activation") else 1
+        hooked = name in activation_names and (name in delta_ok or not needs_delta)
+        in_micro = micro if (hooked and statistic != "gradient") else 1
+        out_micro = micro if (hooked and out_statistic != "gradient") else 1
         inputs[name] /= max(seen, 1) * in_micro
         if need_outputs:
             outputs[name] /= max(seen, 1) * out_micro
@@ -680,10 +758,13 @@ def cache_key(
         parts.append("noref")
     if no_task:
         parts.append("notask")
+    # Name the statistic rather than flagging "not the default", so three
+    # non-default forms do not all read as the same file.
+    short = {"activation": "act", "per_sample": "psamp", "per_token": "ptok"}
     if input_statistic != "gradient":
-        parts.append("act")
+        parts.append(short.get(input_statistic, input_statistic))
     if output_statistic != "gradient":
-        parts.append("actout")
+        parts.append(short.get(output_statistic, output_statistic) + "out")
     if reference_objective != "probe":
         parts.append("reflbl")
     return "subspace_" + "_".join(parts) + f"_{digest}.pt"
