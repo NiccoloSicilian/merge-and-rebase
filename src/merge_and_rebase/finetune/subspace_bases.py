@@ -379,6 +379,9 @@ def accumulate_grams(
     # the hook block and would otherwise find these unbound on the way out.
     stashed: dict[str, torch.Tensor] = {}
     delta_ok: set[str] = set()
+    # The example count of the batch currently in flight, read by the
+    # per_sample hook to confirm which axis it is grouping over.
+    in_flight: dict[str, int] = {}
     if hook_sides:
         # One probe forward settles which modules actually receive the width
         # their weight consumes; a name match alone would hand the root module
@@ -478,6 +481,22 @@ def accumulate_grams(
                         # weight gradient really is the sum over its tokens.
                         x3 = activations if activations.dim() == 3 else activations.unsqueeze(1)
                         d3 = d if d.dim() == 3 else d.unsqueeze(1)
+                        # Dim 0 has to be the example axis. open_clip runs the
+                        # stack batch-first by default and this repo never asks
+                        # otherwise, but Transformer takes batch_first=False and
+                        # under (token, batch, dim) the einsum below would group
+                        # by token position instead -- a wrong Gram, no error,
+                        # nothing in the logs. Checked against the batch the
+                        # loop actually fed in, so it holds whatever the layout
+                        # happens to be.
+                        expected = in_flight.get("examples")
+                        if expected is not None and x3.shape[0] != expected:
+                            raise RuntimeError(
+                                f"{name}: per-sample statistics need the example axis first, but "
+                                f"the hooked tensor is {tuple(x3.shape)} against a batch of "
+                                f"{expected} examples; the model is running sequence-first and "
+                                f"this would group by token position"
+                            )
                         if statistic == "per_sample":
                             inputs[name] += torch.einsum(
                                 "bli,blm,bmj->ij", x3, d3 @ d3.transpose(1, 2), x3
@@ -506,6 +525,10 @@ def accumulate_grams(
             except StopIteration:
                 iterator = iter(loader)
                 batch = next(iterator)
+            if needs_delta:
+                leading = batch[0] if isinstance(batch, (list, tuple)) and batch else None
+                if isinstance(leading, torch.Tensor) and leading.dim() > 0:
+                    in_flight["examples"] = int(leading.shape[0])
             if objective is not None:
                 loss = objective(model, batch, device, generator)
             else:
