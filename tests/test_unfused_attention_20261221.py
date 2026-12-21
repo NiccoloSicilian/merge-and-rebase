@@ -139,6 +139,21 @@ def test_unfusing_covers_every_block_matrix() -> None:
     assert set(resolved) == {name for name, _ in matrices}
 
 
+def _relative_error(got: torch.Tensor, want: torch.Tensor) -> float:
+    """Frobenius error relative to the reference.
+
+    ``accumulate_grams`` allocates its accumulators as float32 and casts the
+    activations down on the way in, so the Grams come back single-precision
+    however the model is typed. The reference below is built in float64 to be
+    an actual reference; the comparison therefore lives at float32 precision,
+    not float64, and a tolerance of 1e-9 would only be testing the cast.
+    """
+
+    want = want.to(got.dtype)
+    scale = float(want.norm())
+    return float((got - want).norm()) / max(scale, 1e-30)
+
+
 def _per_example_grams(
     net: _Net, matrices: list[tuple[str, nn.Parameter]], batches: list[tuple]
 ) -> dict[str, torch.Tensor]:
@@ -188,12 +203,8 @@ def test_per_sample_gram_equals_explicit_per_example_gradients() -> None:
 
     want = _per_example_grams(net, matrices, batches)
     for name, _ in matrices:
-        scale = want[name].abs().max()
-        assert torch.allclose(got[name], want[name], atol=1e-9 * max(float(scale), 1.0)), (
-            name,
-            (got[name] - want[name]).abs().max(),
-            scale,
-        )
+        error = _relative_error(got[name], want[name])
+        assert error < 1e-6, (name, error)
 
 
 def test_default_gradient_path_is_untouched_by_the_shim() -> None:
@@ -219,14 +230,11 @@ def test_default_gradient_path_is_untouched_by_the_shim() -> None:
         for name, param in matrices:
             totals[name] += param.grad.T @ param.grad
     for name, _ in matrices:
-        want = totals[name] / len(batches)
-        assert torch.allclose(got[name], want, atol=1e-12), (name, (got[name] - want).abs().max())
+        error = _relative_error(got[name], totals[name] / len(batches))
+        assert error < 1e-6, (name, error)
 
 
 # ── the real thing ─────────────────────────────────────────────────────────
-
-open_clip = pytest.importorskip("open_clip")
-
 
 @pytest.fixture(scope="module")
 def visual_tower():
@@ -234,8 +242,13 @@ def visual_tower():
 
     ``pretrained=None`` because nothing here depends on the weights' values:
     what is under test is the wiring. Keeps the test offline.
+
+    The skip lives here rather than at module scope on purpose: everything
+    above runs on torch alone, and an environment without open_clip should
+    still get to check the shim's arithmetic.
     """
 
+    open_clip = pytest.importorskip("open_clip")
     torch.manual_seed(0)
     return open_clip.create_model("ViT-B-32", pretrained=None).visual.eval()
 
@@ -250,26 +263,50 @@ def test_real_tower_is_batch_first(visual_tower) -> None:
 def test_real_tower_forward_and_gradients_survive_unfusing(visual_tower) -> None:
     torch.manual_seed(6)
     images = torch.randn(2, 3, 224, 224)
+    # Captured once, before any patching. Keying on names would compare two
+    # different sets: the shim shares the Parameter objects but reaches them
+    # through `attn.qkv.weight` rather than `attn.in_proj_weight`, so
+    # named_parameters() reports the same tensors under new names. Identity is
+    # what the claim is about, so identity is what the test holds on to.
+    params = list(visual_tower.named_parameters())
 
     def run():
-        visual_tower.zero_grad(set_to_none=True)
+        for _, param in params:
+            param.grad = None
         out = visual_tower(images)
         out.square().sum().backward()
-        grads = {n: p.grad.clone() for n, p in visual_tower.named_parameters() if p.grad is not None}
-        return out.detach(), grads
+        return out.detach(), [None if p.grad is None else p.grad.clone() for _, p in params]
 
     want, want_grads = run()
     with unfused_attention(visual_tower):
         got, got_grads = run()
-    visual_tower.zero_grad(set_to_none=True)
+    for _, param in params:
+        param.grad = None
 
     # fp32 through a different attention kernel: compare relative to scale.
     assert torch.allclose(got, want, rtol=1e-4, atol=1e-5), (got - want).abs().max()
-    assert set(got_grads) == set(want_grads)
-    for name, want_grad in want_grads.items():
-        scale = max(float(want_grad.abs().max()), 1e-12)
-        delta = float((got_grads[name] - want_grad).abs().max())
-        assert delta / scale < 1e-3, (name, delta, scale)
+    for (name, _), want_grad, got_grad in zip(params, want_grads, got_grads, strict=True):
+        assert (want_grad is None) == (got_grad is None), name
+        if want_grad is None:
+            continue
+        scale = max(float(want_grad.norm()), 1e-12)
+        assert float((got_grad - want_grad).norm()) / scale < 1e-3, (
+            name,
+            float((got_grad - want_grad).norm()),
+            scale,
+        )
+
+
+def test_unfusing_creates_no_new_parameters(visual_tower) -> None:
+    """The shim must share, not copy: same tensors, new names."""
+
+    before = {id(p) for _, p in visual_tower.named_parameters()}
+    with unfused_attention(visual_tower):
+        during = {id(p) for _, p in visual_tower.named_parameters()}
+        names = {n for n, _ in visual_tower.named_parameters()}
+    assert during == before
+    assert not any("in_proj_weight" in n for n in names)
+    assert sum("attn.qkv.weight" in n for n in names) == 12
 
 
 def test_real_tower_reaches_every_block_matrix(visual_tower) -> None:
