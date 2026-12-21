@@ -38,6 +38,7 @@ therefore runs through this same code rather than a parallel path.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -48,6 +49,8 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .unfused_attention import unfused_attention
 
 
 # ── eligibility ────────────────────────────────────────────────────────────
@@ -201,12 +204,18 @@ def input_modules(
     model: nn.Module,
     matrices: Sequence[tuple[str, nn.Parameter]],
     probe: Callable[[], Any] | None = None,
+    overrides: Mapping[str, nn.Module] | None = None,
 ) -> tuple[dict[str, nn.Module], list[str]]:
     """Map each matrix to the module whose forward input it multiplies.
 
     A weight ``W`` of a module ``m`` is applied to ``m``'s input, so a forward pre-hook on ``m``
-    sees exactly the ``H`` whose covariance we want. That covers the 36 ``Linear`` weights and the
-    12 fused ``in_proj_weight`` tensors of an open_clip ViT-B/32 visual tower.
+    sees exactly the ``H`` whose covariance we want. On an open_clip ViT-B/32 visual tower that
+    reaches 36 of the 48 block matrices unaided: the 24 MLP ``Linear`` weights, plus the 12 fused
+    ``in_proj_weight`` tensors, whose input *is* the attention module's input. The 12
+    ``out_proj.weight`` are not among them -- ``F.multi_head_attention_forward`` applies out_proj
+    functionally, so that submodule is never called and has no observable input at all. Pass
+    ``overrides`` from :func:`~merge_and_rebase.finetune.unfused_attention.unfused_attention` to
+    give both attention matrices a real boundary and take the count to 48.
 
     Holding the tensor is not sufficient evidence, which is the trap here: ``proj`` and
     ``positional_embedding`` are attributes of the ``VisionTransformer`` itself, so a name-based
@@ -226,6 +235,15 @@ def input_modules(
     unresolved: list[str] = []
     widths: dict[str, int] = {}
     for name, param in matrices:
+        # An override names the module that now receives this weight's input
+        # -- see unfused_attention, which gives the attention matrices the
+        # boundary nn.MultiheadAttention denies them. Still confirmed by the
+        # probe below like any other candidate.
+        override = overrides.get(name) if overrides else None
+        if override is not None:
+            candidates[name] = override
+            widths[name] = int(param.shape[1])
+            continue
         owner_name = name.rsplit(".", 1)[0] if "." in name else ""
         owner = owners.get(owner_name)
         leaf = name.rsplit(".", 1)[-1]
@@ -373,230 +391,241 @@ def accumulate_grams(
 
     # Which names the input Gram comes from the activations for, and which keep
     # the gradient form. Empty in the default mode, so nothing below changes.
-    activation_names: set[str] = set()
-    handles: list[Any] = []
-    # Bound before the branch, not inside it: the default path never enters
-    # the hook block and would otherwise find these unbound on the way out.
-    stashed: dict[str, torch.Tensor] = {}
-    delta_ok: set[str] = set()
-    # The example count of the batch currently in flight, read by the
-    # per_sample hook to confirm which axis it is grouping over.
-    in_flight: dict[str, int] = {}
-    if hook_sides:
-        # One probe forward settles which modules actually receive the width
-        # their weight consumes; a name match alone would hand the root module
-        # the tensors it merely holds.
-        def _probe() -> None:
-            try:
-                batch = next(iter(loader))
-            except StopIteration as exc:
-                raise RuntimeError("the loader is empty; cannot probe input widths") from exc
-            if objective is not None:
-                objective(model, batch, device, generator)
-            else:
-                model(batch[0].to(device, non_blocking=True))
-
-        # A shuffling DataLoader draws a fresh base seed from the global RNG on
-        # every iter() call, so probing with one would hand the real iterator a
-        # different permutation and silently change which batches the statistics
-        # are built from -- enough, measurably, to move the basis further than
-        # the choice of statistic does. Restore the stream the probe consumed.
-        rng_state = torch.get_rng_state()
-        cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-        try:
-            resolved, unresolved = input_modules(model, matrices, probe=_probe)
-        finally:
-            torch.set_rng_state(rng_state)
-            if cuda_state is not None:
-                torch.cuda.set_rng_state_all(cuda_state)
-        activation_names = set(resolved)
-        if unresolved and log is not None:
-            log(
-                f"activation statistic (in={statistic}, out={out_statistic}): "
-                f"{len(resolved)} matrices hooked, "
-                f"{len(unresolved)} have no input module and keep the gradient Gram "
-                f"({', '.join(unresolved[:3])}{'...' if len(unresolved) > 3 else ''})"
-            )
-        widths = {name: param.shape[1] for name, param in matrices}
-        heights = {name: param.shape[0] for name, param in matrices}
-        weights = {name: param for name, param in matrices}
-        # A matrix whose module boundary does not expose the delta its own
-        # output carries keeps the batch form. `in_proj_weight` is the case:
-        # the attention module's grad_output is the 768-wide attention result,
-        # not the 2304-wide qkv the weight produces.
-
-        def _make_hook(name: str):
-            def hook(_module, args):
-                if not args:
-                    return
-                activations = args[0]
-                if not isinstance(activations, torch.Tensor):
-                    return
-                if activations.shape[-1] != widths[name]:
-                    raise RuntimeError(
-                        f"{name}: hooked input has width {activations.shape[-1]} but the weight "
-                        f"expects {widths[name]}; the parameter was mapped to the wrong module"
-                    )
-                with torch.no_grad():
-                    flat = activations.detach().reshape(-1, activations.shape[-1]).float()
-                    if needs_delta:
-                        # Keep the shape: per_sample needs the example axis.
-                        stashed[name] = activations.detach().float()
-                    if statistic == "activation":
-                        inputs[name] += flat.T @ flat
-                    if need_outputs and out_statistic == "activation":
-                        # E[y y^T] with y = W_0 x, computed rather than hooked:
-                        # in_proj's output is internal to the attention module
-                        # and never reaches its boundary, while x is available
-                        # for every matrix. Note E[y y^T] = W E[x x^T] W^T
-                        # exactly, so this side carries nothing the input side
-                        # and W_0 do not already determine -- it drops the
-                        # gradient information rather than adding to it.
-                        projected = flat @ weights[name].detach().float().T
-                        outputs[name] += projected.T @ projected
-            return hook
-
-        def _make_backward_hook(name: str):
-            def hook(_module, _grad_input, grad_output):
-                if not grad_output or not isinstance(grad_output[0], torch.Tensor):
-                    return
-                delta = grad_output[0]
-                activations = stashed.pop(name, None)
-                if activations is None or delta.shape[-1] != heights[name]:
-                    return
-                delta_ok.add(name)
-                with torch.no_grad():
-                    d = delta.detach().float()
-                    if statistic == "per_token" or out_statistic == "per_token":
-                        xf = activations.reshape(-1, activations.shape[-1])
-                        df = d.reshape(-1, d.shape[-1])
-                        if statistic == "per_token":
-                            inputs[name] += (xf * df.pow(2).sum(1, keepdim=True)).T @ xf
-                        if need_outputs and out_statistic == "per_token":
-                            outputs[name] += (df * xf.pow(2).sum(1, keepdim=True)).T @ df
-                    if statistic == "per_sample" or out_statistic == "per_sample":
-                        # sum_i x_i^T (d_i d_i^T) x_i, and its transpose-side
-                        # twin. Grouping by example keeps the within-example
-                        # token cross terms, which belong there: one example's
-                        # weight gradient really is the sum over its tokens.
-                        x3 = activations if activations.dim() == 3 else activations.unsqueeze(1)
-                        d3 = d if d.dim() == 3 else d.unsqueeze(1)
-                        # Dim 0 has to be the example axis. open_clip runs the
-                        # stack batch-first by default and this repo never asks
-                        # otherwise, but Transformer takes batch_first=False and
-                        # under (token, batch, dim) the einsum below would group
-                        # by token position instead -- a wrong Gram, no error,
-                        # nothing in the logs. Checked against the batch the
-                        # loop actually fed in, so it holds whatever the layout
-                        # happens to be.
-                        expected = in_flight.get("examples")
-                        if expected is not None and x3.shape[0] != expected:
-                            raise RuntimeError(
-                                f"{name}: per-sample statistics need the example axis first, but "
-                                f"the hooked tensor is {tuple(x3.shape)} against a batch of "
-                                f"{expected} examples; the model is running sequence-first and "
-                                f"this would group by token position"
-                            )
-                        if statistic == "per_sample":
-                            inputs[name] += torch.einsum(
-                                "bli,blm,bmj->ij", x3, d3 @ d3.transpose(1, 2), x3
-                            )
-                        if need_outputs and out_statistic == "per_sample":
-                            outputs[name] += torch.einsum(
-                                "bli,blm,bmj->ij", d3, x3 @ x3.transpose(1, 2), d3
-                            )
-            return hook
-
-        for name, module in resolved.items():
-            handles.append(module.register_forward_pre_hook(_make_hook(name)))
-            if needs_delta:
-                handles.append(module.register_full_backward_hook(_make_backward_hook(name)))
-
-    was_training = model.training
-    model.eval()
-    iterator = iter(loader)
-    seen = 0
-    micro = max(1, int(micro_batches))
-    for index in range(batches):
-        model.zero_grad(set_to_none=True)
-        for _ in range(micro):
-            try:
-                batch = next(iterator)
-            except StopIteration:
-                iterator = iter(loader)
-                batch = next(iterator)
-            if needs_delta:
-                leading = batch[0] if isinstance(batch, (list, tuple)) and batch else None
-                if isinstance(leading, torch.Tensor) and leading.dim() > 0:
-                    in_flight["examples"] = int(leading.shape[0])
-            if objective is not None:
-                loss = objective(model, batch, device, generator)
-            else:
-                images, labels = batch[0], batch[1]
-                images = images.to(device, non_blocking=True)
-                output = model(images)
-                if kind == "task":
-                    loss = F.cross_entropy(output, labels.to(device, non_blocking=True))
-                else:
-                    normalized = output / (output.norm(dim=-1, keepdim=True) + 1e-8)
-                    probe = torch.randn(
-                        normalized.shape[-1], device=device, dtype=torch.float32,
-                        generator=generator,
-                    )
-                    loss = (normalized.float() @ probe).sum()
-            # Inside the micro loop on purpose: the gradients accumulate into
-            # .grad, so one Gram term below is formed from all `micro` batches.
-            loss.backward()
-        with torch.no_grad():
-            for name, param in matrices:
-                if param.grad is None:
-                    continue
-                gradient = param.grad.float()
-                served_in = name in activation_names and (
-                    statistic == "activation" or (statistic in GRAD_FORMS and name in delta_ok)
-                )
-                served_out = name in activation_names and (
-                    out_statistic == "activation"
-                    or (out_statistic in GRAD_FORMS and name in delta_ok)
-                )
-                if not served_in:
-                    inputs[name] += gradient.T @ gradient
-                if need_outputs and not served_out:
-                    outputs[name] += gradient @ gradient.T
-        seen += 1
-        if log is not None and (index + 1) % 10 == 0:
-            log(f"{kind} statistics: {index + 1}/{batches} batches")
-    if needs_delta and log is not None:
-        log(
-            f"per-sample statistics: {len(delta_ok)} of {len(activation_names)} hooked matrices "
-            f"exposed their own delta; the rest kept the batch Gram "
-            f"(in_proj's 2304-wide delta never reaches the attention module's boundary)"
+    # The two attention matrices have no module boundary of their own, so
+    # neither x nor delta is observable for them -- see unfused_attention.
+    # Route them through nn.Linear for the duration of the statistics pass.
+    # The shim shares the Parameter objects, so .grad accumulates exactly
+    # where it did before and the fused 3C x C parameterisation is untouched;
+    # the model is restored on the way out, exception or not.
+    with contextlib.ExitStack() as stack:
+        overrides: Mapping[str, nn.Module] = (
+            stack.enter_context(unfused_attention(model, log=log)) if needs_delta else {}
         )
-    for handle in handles:
-        handle.remove()
-    stashed.clear()
-    model.zero_grad(set_to_none=True)
-    model.train(was_training)
-    # These forwards ran with gradients enabled, so the runtime feature cache now
-    # holds non-leaf tensors. Release them here, where they were created, rather
-    # than leaving them for whatever runs next.
-    from .strategies._subspace_parameterization import clear_runtime_feature_cache
+        activation_names: set[str] = set()
+        handles: list[Any] = []
+        # Bound before the branch, not inside it: the default path never enters
+        # the hook block and would otherwise find these unbound on the way out.
+        stashed: dict[str, torch.Tensor] = {}
+        delta_ok: set[str] = set()
+        # The example count of the batch currently in flight, read by the
+        # per_sample hook to confirm which axis it is grouping over.
+        in_flight: dict[str, int] = {}
+        if hook_sides:
+            # One probe forward settles which modules actually receive the width
+            # their weight consumes; a name match alone would hand the root module
+            # the tensors it merely holds.
+            def _probe() -> None:
+                try:
+                    batch = next(iter(loader))
+                except StopIteration as exc:
+                    raise RuntimeError("the loader is empty; cannot probe input widths") from exc
+                if objective is not None:
+                    objective(model, batch, device, generator)
+                else:
+                    model(batch[0].to(device, non_blocking=True))
 
-    clear_runtime_feature_cache(model)
-    for name in inputs:
-        # The hooks fire once per forward and the gradient term once per
-        # aggregated batch, so the two are divided by different counts. The
-        # basis does not depend on either -- the generalised problem is
-        # invariant to the numerator's scale and the ridge is relative to the
-        # denominator's own trace -- but the reported diagnostics are easier to
-        # read when both sides are per-batch means.
-        hooked = name in activation_names and (name in delta_ok or not needs_delta)
-        in_micro = micro if (hooked and statistic != "gradient") else 1
-        out_micro = micro if (hooked and out_statistic != "gradient") else 1
-        inputs[name] /= max(seen, 1) * in_micro
-        if need_outputs:
-            outputs[name] /= max(seen, 1) * out_micro
-    return inputs, outputs, seen
+            # A shuffling DataLoader draws a fresh base seed from the global RNG on
+            # every iter() call, so probing with one would hand the real iterator a
+            # different permutation and silently change which batches the statistics
+            # are built from -- enough, measurably, to move the basis further than
+            # the choice of statistic does. Restore the stream the probe consumed.
+            rng_state = torch.get_rng_state()
+            cuda_state = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            try:
+                resolved, unresolved = input_modules(
+                    model, matrices, probe=_probe, overrides=overrides
+                )
+            finally:
+                torch.set_rng_state(rng_state)
+                if cuda_state is not None:
+                    torch.cuda.set_rng_state_all(cuda_state)
+            activation_names = set(resolved)
+            if unresolved and log is not None:
+                log(
+                    f"activation statistic (in={statistic}, out={out_statistic}): "
+                    f"{len(resolved)} matrices hooked, "
+                    f"{len(unresolved)} have no input module and keep the gradient Gram "
+                    f"({', '.join(unresolved[:3])}{'...' if len(unresolved) > 3 else ''})"
+                )
+            widths = {name: param.shape[1] for name, param in matrices}
+            heights = {name: param.shape[0] for name, param in matrices}
+            weights = {name: param for name, param in matrices}
+            # A matrix whose module boundary does not expose the delta its own
+            # output carries keeps the batch form. With the attention unfused
+            # above, every block matrix has such a boundary; this is the net
+            # that catches architectures the shim does not reach.
+
+            def _make_hook(name: str):
+                def hook(_module, args):
+                    if not args:
+                        return
+                    activations = args[0]
+                    if not isinstance(activations, torch.Tensor):
+                        return
+                    if activations.shape[-1] != widths[name]:
+                        raise RuntimeError(
+                            f"{name}: hooked input has width {activations.shape[-1]} but the weight "
+                            f"expects {widths[name]}; the parameter was mapped to the wrong module"
+                        )
+                    with torch.no_grad():
+                        flat = activations.detach().reshape(-1, activations.shape[-1]).float()
+                        if needs_delta:
+                            # Keep the shape: per_sample needs the example axis.
+                            stashed[name] = activations.detach().float()
+                        if statistic == "activation":
+                            inputs[name] += flat.T @ flat
+                        if need_outputs and out_statistic == "activation":
+                            # E[y y^T] with y = W_0 x, computed rather than hooked:
+                            # in_proj's output is internal to the attention module
+                            # and never reaches its boundary, while x is available
+                            # for every matrix. Note E[y y^T] = W E[x x^T] W^T
+                            # exactly, so this side carries nothing the input side
+                            # and W_0 do not already determine -- it drops the
+                            # gradient information rather than adding to it.
+                            projected = flat @ weights[name].detach().float().T
+                            outputs[name] += projected.T @ projected
+                return hook
+
+            def _make_backward_hook(name: str):
+                def hook(_module, _grad_input, grad_output):
+                    if not grad_output or not isinstance(grad_output[0], torch.Tensor):
+                        return
+                    delta = grad_output[0]
+                    activations = stashed.pop(name, None)
+                    if activations is None or delta.shape[-1] != heights[name]:
+                        return
+                    delta_ok.add(name)
+                    with torch.no_grad():
+                        d = delta.detach().float()
+                        if statistic == "per_token" or out_statistic == "per_token":
+                            xf = activations.reshape(-1, activations.shape[-1])
+                            df = d.reshape(-1, d.shape[-1])
+                            if statistic == "per_token":
+                                inputs[name] += (xf * df.pow(2).sum(1, keepdim=True)).T @ xf
+                            if need_outputs and out_statistic == "per_token":
+                                outputs[name] += (df * xf.pow(2).sum(1, keepdim=True)).T @ df
+                        if statistic == "per_sample" or out_statistic == "per_sample":
+                            # sum_i x_i^T (d_i d_i^T) x_i, and its transpose-side
+                            # twin. Grouping by example keeps the within-example
+                            # token cross terms, which belong there: one example's
+                            # weight gradient really is the sum over its tokens.
+                            x3 = activations if activations.dim() == 3 else activations.unsqueeze(1)
+                            d3 = d if d.dim() == 3 else d.unsqueeze(1)
+                            # Dim 0 has to be the example axis. open_clip runs the
+                            # stack batch-first by default and this repo never asks
+                            # otherwise, but Transformer takes batch_first=False and
+                            # under (token, batch, dim) the einsum below would group
+                            # by token position instead -- a wrong Gram, no error,
+                            # nothing in the logs. Checked against the batch the
+                            # loop actually fed in, so it holds whatever the layout
+                            # happens to be.
+                            expected = in_flight.get("examples")
+                            if expected is not None and x3.shape[0] != expected:
+                                raise RuntimeError(
+                                    f"{name}: per-sample statistics need the example axis first, but "
+                                    f"the hooked tensor is {tuple(x3.shape)} against a batch of "
+                                    f"{expected} examples; the model is running sequence-first and "
+                                    f"this would group by token position"
+                                )
+                            if statistic == "per_sample":
+                                inputs[name] += torch.einsum(
+                                    "bli,blm,bmj->ij", x3, d3 @ d3.transpose(1, 2), x3
+                                )
+                            if need_outputs and out_statistic == "per_sample":
+                                outputs[name] += torch.einsum(
+                                    "bli,blm,bmj->ij", d3, x3 @ x3.transpose(1, 2), d3
+                                )
+                return hook
+
+            for name, module in resolved.items():
+                handles.append(module.register_forward_pre_hook(_make_hook(name)))
+                if needs_delta:
+                    handles.append(module.register_full_backward_hook(_make_backward_hook(name)))
+
+        was_training = model.training
+        model.eval()
+        iterator = iter(loader)
+        seen = 0
+        micro = max(1, int(micro_batches))
+        for index in range(batches):
+            model.zero_grad(set_to_none=True)
+            for _ in range(micro):
+                try:
+                    batch = next(iterator)
+                except StopIteration:
+                    iterator = iter(loader)
+                    batch = next(iterator)
+                if needs_delta:
+                    leading = batch[0] if isinstance(batch, (list, tuple)) and batch else None
+                    if isinstance(leading, torch.Tensor) and leading.dim() > 0:
+                        in_flight["examples"] = int(leading.shape[0])
+                if objective is not None:
+                    loss = objective(model, batch, device, generator)
+                else:
+                    images, labels = batch[0], batch[1]
+                    images = images.to(device, non_blocking=True)
+                    output = model(images)
+                    if kind == "task":
+                        loss = F.cross_entropy(output, labels.to(device, non_blocking=True))
+                    else:
+                        normalized = output / (output.norm(dim=-1, keepdim=True) + 1e-8)
+                        probe = torch.randn(
+                            normalized.shape[-1], device=device, dtype=torch.float32,
+                            generator=generator,
+                        )
+                        loss = (normalized.float() @ probe).sum()
+                # Inside the micro loop on purpose: the gradients accumulate into
+                # .grad, so one Gram term below is formed from all `micro` batches.
+                loss.backward()
+            with torch.no_grad():
+                for name, param in matrices:
+                    if param.grad is None:
+                        continue
+                    gradient = param.grad.float()
+                    served_in = name in activation_names and (
+                        statistic == "activation" or (statistic in GRAD_FORMS and name in delta_ok)
+                    )
+                    served_out = name in activation_names and (
+                        out_statistic == "activation"
+                        or (out_statistic in GRAD_FORMS and name in delta_ok)
+                    )
+                    if not served_in:
+                        inputs[name] += gradient.T @ gradient
+                    if need_outputs and not served_out:
+                        outputs[name] += gradient @ gradient.T
+            seen += 1
+            if log is not None and (index + 1) % 10 == 0:
+                log(f"{kind} statistics: {index + 1}/{batches} batches")
+        if needs_delta and log is not None:
+            log(
+                f"per-sample statistics: {len(delta_ok)} of {len(activation_names)} hooked "
+                f"matrices exposed their own delta; the rest kept the batch Gram"
+            )
+        for handle in handles:
+            handle.remove()
+        stashed.clear()
+        model.zero_grad(set_to_none=True)
+        model.train(was_training)
+        # These forwards ran with gradients enabled, so the runtime feature cache now
+        # holds non-leaf tensors. Release them here, where they were created, rather
+        # than leaving them for whatever runs next.
+        from .strategies._subspace_parameterization import clear_runtime_feature_cache
+
+        clear_runtime_feature_cache(model)
+        for name in inputs:
+            # The hooks fire once per forward and the gradient term once per
+            # aggregated batch, so the two are divided by different counts. The
+            # basis does not depend on either -- the generalised problem is
+            # invariant to the numerator's scale and the ridge is relative to the
+            # denominator's own trace -- but the reported diagnostics are easier to
+            # read when both sides are per-batch means.
+            hooked = name in activation_names and (name in delta_ok or not needs_delta)
+            in_micro = micro if (hooked and statistic != "gradient") else 1
+            out_micro = micro if (hooked and out_statistic != "gradient") else 1
+            inputs[name] /= max(seen, 1) * in_micro
+            if need_outputs:
+                outputs[name] /= max(seen, 1) * out_micro
+        return inputs, outputs, seen
 
 
 # ── assembly ───────────────────────────────────────────────────────────────
